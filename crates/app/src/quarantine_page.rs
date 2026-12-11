@@ -430,6 +430,12 @@ impl QuarantinePage {
         self.left_behind = self.sessions.first().map(|s| (s.dir.clone(), report));
     }
 
+    /// Whether a purge or restore job is running.
+    #[cfg(test)]
+    pub fn purging_for_test(&self) -> bool {
+        self.job.is_some()
+    }
+
     #[cfg(test)]
     pub fn confirm_for_test(&mut self, open: bool) {
         self.confirm_purge = self

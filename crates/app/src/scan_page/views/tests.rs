@@ -754,7 +754,10 @@ fn grouped_lists_are_read_only_until_select_and_groups_open_on_click() {
                 .is_none()
         );
         // The group's second line (its name is also in the category filter).
-        h.get_by_label_contains("from ~/Library/Logs/b").click();
+        h.query_all_by_label_contains("from ~/Library/Logs/b")
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .expect("the group is a button")
+            .click();
         settle(&mut h);
         assert!(h.state().arranged.groups[0].open, "at {width}");
         assert!(selected(h.state()).is_empty());

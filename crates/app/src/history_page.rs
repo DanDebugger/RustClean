@@ -465,13 +465,12 @@ impl HistoryPage {
                 }
             }
             let w = (ui.available_width() - 8.0).clamp(140.0, 260.0);
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.text)
-                        .hint_text("Filter by name or folder")
-                        .desired_width(w),
-                )
-                .changed();
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.text)
+                    .hint_text("Filter by name or folder")
+                    .desired_width(w),
+            );
+            changed |= crate::shortcuts::search_field(ui.ctx(), search).changed();
         });
         ui.add_space(6.0);
 
@@ -879,7 +878,6 @@ fn session_card(ui: &mut Ui, s: &SessionSummary, selected: bool, open: Option<bo
             format!("{}, {}", session_label(s), session_counts(s)),
         )
     });
-    crate::components::focus_ring(ui, &response);
     response
 }
 

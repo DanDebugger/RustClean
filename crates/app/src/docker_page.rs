@@ -148,6 +148,16 @@ impl DockerPage {
         }
     }
 
+    /// Whether the list shows checkboxes and the action bar.
+    pub fn is_selecting(&self) -> bool {
+        self.select_mode
+    }
+
+    /// Back to browsing, like the "Done" button. The selection is kept.
+    pub fn leave_select_mode(&mut self) {
+        self.select_mode = false;
+    }
+
     pub fn is_busy(&self) -> bool {
         self.scan_job.is_some() || self.clean_job.is_some()
     }
@@ -426,7 +436,7 @@ impl DockerPage {
                     if ui
                         .add(Button::new(text).min_size(egui::vec2(0.0, 32.0)))
                         .on_hover_text(if select_mode {
-                            "Leave selection mode (your selection is kept)"
+                            "Leave selection mode (Esc). Your selection is kept."
                         } else {
                             "Choose Docker items to remove"
                         })
@@ -607,6 +617,17 @@ impl DockerPage {
                 .response
                 .interact(egui::Sense::click())
                 .on_hover_text("Show only this type");
+            widgets::describe(
+                &resp,
+                format!(
+                    "{}, {} to free, {} total",
+                    kind.label(),
+                    format_bytes(t.reclaimable),
+                    t.count
+                ),
+                active,
+            );
+            crate::components::focus_ring(ui, &resp);
             if resp.clicked() {
                 new_filter = Some(if active { None } else { Some(kind) });
             }
@@ -784,6 +805,16 @@ impl DockerPage {
                                             });
                                         });
                                 });
+                                widgets::describe(
+                                    &resp,
+                                    format!(
+                                        "{}, {}, {}",
+                                        widgets::display_text(&item.name),
+                                        item.class.label(),
+                                        format_bytes(item.size)
+                                    ),
+                                    open_detail == Some(idx),
+                                );
                                 if resp.clicked() {
                                     clicked = Some(idx);
                                 }
@@ -798,7 +829,8 @@ impl DockerPage {
                     TableBuilder::new(ui)
                         .striped(false)
                         .resizable(false)
-                        .sense(egui::Sense::click())
+                        // One Tab stop per row (`widgets::row_stop`), not per cell.
+                        .sense(egui::Sense::CLICK)
                         .auto_shrink([false, false])
                         .min_scrolled_height(0.0)
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -845,7 +877,20 @@ impl DockerPage {
                                         ui.add_enabled(false, Checkbox::new(&mut false, ""));
                                     }
                                 });
+                                let mut stop = None;
                                 row.col(|ui| {
+                                    stop = Some(widgets::row_stop(
+                                        ui,
+                                        format!(
+                                            "{}, {}, {}",
+                                            widgets::display_text(&item.name),
+                                            item.class.label(),
+                                            format_bytes(item.size)
+                                        ),
+                                        open_detail == Some(idx),
+                                        select_mode.then_some(item.class.is_selectable()),
+                                        Some(&mut selected[idx]),
+                                    ));
                                     ui.add_space(crate::theme::space::XL);
                                     ui.vertical(|ui| {
                                         ui.label(
@@ -869,7 +914,7 @@ impl DockerPage {
                                         r.on_hover_text(widgets::display_text(reason));
                                     }
                                 });
-                                if row.response().clicked() {
+                                if row.response().clicked() || stop.is_some_and(|s| s.clicked()) {
                                     clicked = Some(idx);
                                 }
                             });
@@ -1087,7 +1132,18 @@ impl DockerPage {
         let plan = &state.plan;
         let review = plan.review_count();
         let modal = dialog::show(ctx, Id::new("docker_confirm"), 720.0, |ui| {
-            dialog::title(ui, &format!("Remove {} Docker items?", plan.items().len()));
+            dialog::title(
+                ui,
+                &format!(
+                    "Remove {} Docker {}?",
+                    plan.items().len(),
+                    if plan.items().len() == 1 {
+                        "item"
+                    } else {
+                        "items"
+                    }
+                ),
+            );
             ui.label(
                 RichText::new(format!(
                     "About {} will be freed. Docker items do not go to the {}: this cannot be undone. Docker itself refuses anything still in use.",
@@ -1099,10 +1155,10 @@ impl DockerPage {
             if plan.rejected() > 0 {
                 widgets::warning(
                     ui,
-                    format!(
-                        "{} selected items are protected and will be skipped.",
-                        plan.rejected()
-                    ),
+                    match plan.rejected() {
+                        1 => "1 selected item is protected and will be skipped.".to_string(),
+                        n => format!("{n} selected items are protected and will be skipped."),
+                    },
                 );
             }
             ui.add_space(6.0);
@@ -1141,7 +1197,10 @@ impl DockerPage {
             if review > 0 {
                 ui.checkbox(
                     &mut state.review_ack,
-                    format!("I checked the {review} items marked Review"),
+                    match review {
+                        1 => "I checked the 1 item marked Review".to_string(),
+                        n => format!("I checked the {n} items marked Review"),
+                    },
                 );
             }
             ui.checkbox(
@@ -1221,14 +1280,16 @@ impl DockerPage {
             if r.dry_run {
                 ui.heading("Dry run complete");
                 ui.label(format!(
-                    "{would} items (~{}) would be removed. Nothing was changed.",
+                    "{} (~{}) would be removed. Nothing was changed.",
+                    widgets::count(would as u64, "item"),
                     format_bytes(r.bytes_affected())
                 ));
             } else {
                 ui.heading("Docker cleanup complete");
                 ui.label(
                     RichText::new(format!(
-                        "{removed} items removed (~{} reclaimed).",
+                        "{} removed (~{} reclaimed).",
+                        widgets::count(removed as u64, "item"),
                         format_bytes(r.bytes_affected())
                     ))
                     .strong(),

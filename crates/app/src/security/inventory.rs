@@ -110,10 +110,11 @@ impl Inventory {
         });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.show_review_only, "Show review signals only");
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.process_search)
                     .hint_text("Search name or path"),
             );
+            crate::shortcuts::search_field(ui.ctx(), search);
         });
         let query = self.process_search.trim().to_ascii_lowercase();
         let matching: Vec<_> = report

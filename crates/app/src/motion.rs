@@ -46,9 +46,31 @@ pub fn enabled(pref: MotionPref, system_reduced: bool) -> bool {
     }
 }
 
+/// How long egui's own transitions last (widget hover, dialog fade-in,
+/// collapsing headers) when motion is on. Short on purpose.
+const TRANSITION_SECONDS: f32 = 0.12;
+
+/// Applies the motion choice for this frame. Switching it also retimes
+/// egui's built-in transitions: with reduced motion they are immediate.
 pub fn set(ui: &egui::Ui, enabled: bool) {
+    let key = egui::Id::new("rustclean_motion_enabled");
+    let ctx = ui.ctx();
+    let before: Option<bool> = ctx.data(|d| d.get_temp(key));
+    if before != Some(enabled) {
+        let seconds = if enabled { TRANSITION_SECONDS } else { 0.0 };
+        ctx.all_styles_mut(|style| style.animation_time = seconds);
+    }
+    ctx.data_mut(|d| d.insert_temp(key, enabled));
+}
+
+/// 0.0 to 1.0, easing toward `target` for hover and selection fills. Jumps
+/// straight there when motion is off, and stops repainting once it arrives.
+pub fn toggle(ui: &egui::Ui, id: egui::Id, target: bool) -> f32 {
+    if !is_enabled(ui) {
+        return f32::from(target);
+    }
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new("rustclean_motion_enabled"), enabled));
+        .animate_bool_with_time(id, target, TRANSITION_SECONDS)
 }
 
 pub fn is_enabled(ui: &egui::Ui) -> bool {
@@ -167,6 +189,19 @@ pub fn busy_bar(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reduced_motion_makes_egui_transitions_immediate() {
+        let ctx = egui::Context::default();
+        let seconds = |ctx: &egui::Context| ctx.global_style().animation_time;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            set(ui, false);
+            assert_eq!(seconds(ui.ctx()), 0.0);
+            assert_eq!(toggle(ui, egui::Id::new("t"), true), 1.0);
+            set(ui, true);
+            assert!(seconds(ui.ctx()) > 0.0 && seconds(ui.ctx()) <= 0.2);
+        });
+    }
+
     #[test]
     fn reduce_motion_is_immediate() {
         assert!(!enabled(MotionPref::System, true));

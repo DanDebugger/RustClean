@@ -15,6 +15,15 @@ pub fn set_units(units: UnitPref) {
     DISPLAY_UNITS.store(u8::from(units == UnitPref::Binary), Ordering::Relaxed);
 }
 
+/// "1 item", "3 items": the noun agrees with the number.
+pub fn count(n: u64, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if DISPLAY_UNITS.load(Ordering::Relaxed) == 0 {
         return rustclean_core::format_bytes(bytes);
@@ -503,14 +512,68 @@ pub fn file_status(ui: &mut Ui, c: &rustclean_core::Candidate, recommended: bool
 
 /// A whole area that can be clicked, underneath its own widgets: a checkbox
 /// inside it still gets its own clicks.
+///
+/// It can be focused with Tab and pressed with Enter or Space, and shows the
+/// focus ring. Callers describe it for screen readers with [`describe`].
 pub fn clickable(ui: &mut Ui, content: impl FnOnce(&mut Ui)) -> Response {
     let builder = egui::UiBuilder::new().sense(egui::Sense::click());
-    ui.scope_builder(builder, |ui| {
-        // Selectable text would take the click.
-        ui.style_mut().interaction.selectable_labels = false;
-        content(ui);
-    })
-    .response
+    let response = ui
+        .scope_builder(builder, |ui| {
+            // Selectable text would take the click.
+            ui.style_mut().interaction.selectable_labels = false;
+            content(ui);
+        })
+        .response;
+    crate::components::focus_ring(ui, &response);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response
+}
+
+/// Tells screen readers what a custom clickable is: a button named `label`
+/// (include its state in the words, e.g. "expanded"), `selected` when it is
+/// the open or chosen one.
+pub fn describe(response: &Response, label: impl Into<String>, selected: bool) {
+    let label = label.into();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label.clone())
+    });
+}
+
+/// The single keyboard stop of a table row, drawn in the row's name cell.
+/// The table's cells are not focusable themselves (they would be five Tab
+/// stops per row); a click anywhere on the row still reaches the table.
+///
+/// `selecting` is `Some(removable)` in selection mode. Space then belongs to
+/// the selection: it flips `selected` for a removable row and does nothing for
+/// a locked one (Unknown, Protected, the kept copy), whereas Enter opens the
+/// details. Outside selection mode, Space and Enter both open the details.
+/// Call it first in the cell, before its content.
+pub fn row_stop(
+    ui: &mut Ui,
+    label: impl Into<String>,
+    active: bool,
+    selecting: Option<bool>,
+    selected: Option<&mut bool>,
+) -> Response {
+    let id = ui.id().with("row_stop");
+    if selecting.is_some() && ui.memory(|m| m.has_focus(id)) {
+        let space = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        if space
+            && selecting == Some(true)
+            && let Some(selected) = selected
+        {
+            *selected = !*selected;
+        }
+    }
+    let response = ui.interact(ui.max_rect(), id, egui::Sense::click());
+    describe(&response, label, active);
+    crate::components::focus_ring(ui, &response);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response
 }
 
 /// One file as a stacked card row (narrow layout). `selected` is `None`
@@ -529,7 +592,7 @@ pub fn file_card(
 ) -> Response {
     let p = palette(ui);
     let fill = if active { p.accent_soft } else { p.surface };
-    clickable(ui, |ui| {
+    let response = clickable(ui, |ui| {
         egui::Frame::new()
             .fill(fill)
             .inner_margin(Margin::symmetric(12, 8))
@@ -565,7 +628,18 @@ pub fn file_card(
                     });
                 });
             });
-    })
+    });
+    describe(
+        &response,
+        format!(
+            "{}, {}, {}",
+            display_text(&c.file_name()),
+            c.class.label(),
+            format_bytes(c.disk_usage)
+        ),
+        active,
+    );
+    response
 }
 
 /// A file's folder, after the module's tag if it has one.

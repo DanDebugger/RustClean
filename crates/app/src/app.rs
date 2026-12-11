@@ -1,6 +1,8 @@
 //! Application state and page routing. Navigation chrome is in `shell`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{RichText, Ui};
 use rustclean_apps::LeftoversModule;
@@ -16,17 +18,19 @@ use crate::docker_page::DockerPage;
 use crate::history_page::HistoryPage;
 use crate::memory_page::MemoryPage;
 use crate::navigation::Page;
+use crate::palette::{self, Palette};
 use crate::prefs::{self, Preferences};
 use crate::quarantine_page::QuarantinePage;
 use crate::scan_page::ScanPage;
 use crate::security::SecurityPage;
 use crate::storage_page::StoragePage;
 use crate::widgets::format_bytes;
-use crate::{settings_page, shell, smart_scan, theme, widgets};
+use crate::{settings_page, shell, shortcuts, smart_scan, theme, widgets};
 
 pub struct RustCleanApp {
     pub(crate) page: Page,
     pub(crate) state: Option<Loaded>,
+    pub(crate) palette: Palette,
 }
 
 /// How often disk figures are re-read, so freed space (emptying the Trash,
@@ -50,6 +54,9 @@ pub struct Loaded {
     pub storage: StoragePage,
     pub prefs: Preferences,
     pub monitor: Option<rustclean_monitor::Monitor>,
+    /// Whether the shown page uses fresh memory readings. The sampler only
+    /// wakes the UI then, so an idle app on any other page repaints rarely.
+    monitor_repaint: Arc<AtomicBool>,
     pub memory: MemoryPage,
     pub onboarding_step: u8,
     pub show_new_banner: bool,
@@ -94,14 +101,10 @@ impl Loaded {
                 prefs.picked.insert("docker");
             }
         }
-        let monitor = if prefs.visible(Page::Memory) {
-            let ctx = ctx.clone();
-            Some(rustclean_monitor::Monitor::start(move || {
-                ctx.request_repaint()
-            }))
-        } else {
-            None
-        };
+        let monitor_repaint = Arc::new(AtomicBool::new(true));
+        let monitor = prefs
+            .visible(Page::Memory)
+            .then(|| start_monitor(ctx, &monitor_repaint));
         let page = |id, module: Box<dyn rustclean_core::CleanupModule>| {
             ScanPage::new(id, module, home.clone(), rules.clone())
         };
@@ -118,6 +121,7 @@ impl Loaded {
             storage: StoragePage::new(home.clone()),
             prefs,
             monitor,
+            monitor_repaint,
             memory: MemoryPage::new(home.clone()),
             onboarding_step: if existing_user { 0 } else { 1 },
             show_new_banner: existing_user,
@@ -213,6 +217,53 @@ impl Loaded {
         }
     }
 
+    /// True when `page` is a cleanup or Docker page showing its list in
+    /// selection mode.
+    pub fn is_selecting(&self, page: Page) -> bool {
+        match page {
+            Page::Docker => self.docker.is_selecting(),
+            _ => self.scan_page(page).is_some_and(|p| p.is_selecting()),
+        }
+    }
+
+    /// Leaves selection mode on `page`. The selection itself is kept.
+    pub fn leave_selection(&mut self, page: Page) {
+        match page {
+            Page::Docker => self.docker.leave_select_mode(),
+            _ => {
+                if let Some(p) = self.scan_page_mut(page) {
+                    p.leave_select_mode();
+                }
+            }
+        }
+    }
+
+    fn scan_page(&self, page: Page) -> Option<&ScanPage> {
+        Some(match page {
+            Page::JunkCleaner => &self.junk,
+            Page::AppCaches => &self.app_caches,
+            Page::BrowserCleaner => &self.browser,
+            Page::DeveloperCleaner => &self.developer,
+            Page::LargeFiles => &self.large_files,
+            Page::DuplicateFinder => &self.duplicates,
+            Page::AppCleaner => &self.leftovers,
+            _ => return None,
+        })
+    }
+
+    fn scan_page_mut(&mut self, page: Page) -> Option<&mut ScanPage> {
+        Some(match page {
+            Page::JunkCleaner => &mut self.junk,
+            Page::AppCaches => &mut self.app_caches,
+            Page::BrowserCleaner => &mut self.browser,
+            Page::DeveloperCleaner => &mut self.developer,
+            Page::LargeFiles => &mut self.large_files,
+            Page::DuplicateFinder => &mut self.duplicates,
+            Page::AppCleaner => &mut self.leftovers,
+            _ => return None,
+        })
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.memory.poll();
         let mut disk_changed = false;
@@ -275,6 +326,7 @@ impl RustCleanApp {
         Self {
             page: Page::Dashboard,
             state,
+            palette: Palette::default(),
         }
     }
 }
@@ -292,8 +344,20 @@ impl eframe::App for RustCleanApp {
             .as_ref()
             .is_some_and(|s| !s.prefs.onboarded && s.onboarding_step > 0);
         // Guided Start owns the window until the user finishes or skips it.
-        if !onboarding {
-            shell::navigation(ui, &mut self.page, self.state.as_mut());
+        let palette_clicked =
+            !onboarding && shell::navigation(ui, &mut self.page, self.state.as_mut());
+        if !onboarding && let Some(state) = self.state.as_mut() {
+            let ctx = ui.ctx();
+            let pressed = shortcuts::poll(ctx);
+            if pressed.palette || palette_clicked {
+                self.palette.open();
+            }
+            if pressed.search {
+                shortcuts::request_search_focus(ctx);
+            }
+            if state.is_selecting(self.page) && shortcuts::take_escape(ctx) {
+                state.leave_selection(self.page);
+            }
         }
 
         let pad = if compact {
@@ -315,11 +379,17 @@ impl eframe::App for RustCleanApp {
             state.poll(ui.ctx());
             if let Some(monitor) = &state.monitor {
                 let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
+                // Only the Memory page shows live readings; the Dashboard
+                // shows a pressure label that a slow sample keeps current.
                 let cadence = if minimized { rustclean_monitor::Cadence::Paused }
-                    else if matches!(self.page, Page::Memory | Page::Dashboard) { rustclean_monitor::Cadence::Fast }
+                    else if self.page == Page::Memory { rustclean_monitor::Cadence::Fast }
                     else { rustclean_monitor::Cadence::Slow };
                 monitor.set_cadence(cadence);
             }
+            state.monitor_repaint.store(
+                matches!(self.page, Page::Memory | Page::Dashboard),
+                Ordering::Relaxed,
+            );
             crate::motion::set(ui, crate::motion::enabled(state.prefs.motion, state.system_reduce_motion));
             if !state.prefs.onboarded && state.onboarding_step > 0 {
                 onboarding_ui(ui, state, &mut self.page);
@@ -393,6 +463,20 @@ impl eframe::App for RustCleanApp {
                 Page::Docker => state.docker.ui(ui),
             }
         });
+        // The palette draws over everything, so it comes last.
+        if !onboarding && let Some(state) = self.state.as_mut() {
+            let ctx = ui.ctx().clone();
+            let entries = if self.palette.is_open() {
+                palette::entries(Some(state))
+            } else {
+                Vec::new()
+            };
+            if let Some(action) = self.palette.show(&ctx, &entries) {
+                palette::apply(action, &mut self.page, state, &ctx);
+            }
+        }
+        // A page without a search field leaves the request unclaimed.
+        shortcuts::clear_search_request(ui.ctx());
         let appearance = ui.ctx().options(|o| o.theme_preference);
         if appearance != appearance_before
             && let Some(state) = &self.state
@@ -402,12 +486,19 @@ impl eframe::App for RustCleanApp {
     }
 }
 
+/// Starts the memory sampler. It wakes the UI only while `wanted` is set.
+fn start_monitor(ctx: &egui::Context, wanted: &Arc<AtomicBool>) -> rustclean_monitor::Monitor {
+    let (ctx, wanted) = (ctx.clone(), Arc::clone(wanted));
+    rustclean_monitor::Monitor::start(move || {
+        if wanted.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+        }
+    })
+}
+
 fn sync_monitor(state: &mut Loaded, ctx: &egui::Context) {
     if state.prefs.visible(Page::Memory) && state.monitor.is_none() {
-        let ctx = ctx.clone();
-        state.monitor = Some(rustclean_monitor::Monitor::start(move || {
-            ctx.request_repaint()
-        }));
+        state.monitor = Some(start_monitor(ctx, &state.monitor_repaint));
     } else if !state.prefs.visible(Page::Memory) {
         state.monitor = None;
     }

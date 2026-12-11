@@ -163,7 +163,9 @@ impl ScanPage {
                     let mut builder = TableBuilder::new(ui)
                         .striped(false)
                         .resizable(false)
-                        .sense(egui::Sense::click())
+                        // Clickable, but not a Tab stop per cell: each row has
+                        // one, in its name column (`widgets::row_stop`).
+                        .sense(egui::Sense::CLICK)
                         .auto_shrink([false, false])
                         .min_scrolled_height(0.0)
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -266,7 +268,17 @@ impl ScanPage {
                                                 }
                                             }
                                         });
-                                        row.col(|ui| g.name(ui, !columns.status));
+                                        let mut stop = None;
+                                        row.col(|ui| {
+                                            stop = Some(widgets::row_stop(
+                                                ui,
+                                                g.accessible_label(),
+                                                false,
+                                                None,
+                                                None,
+                                            ));
+                                            g.name(ui, !columns.status)
+                                        });
                                         row.col(|ui| {
                                             ui.label(RichText::new(format_bytes(g.bytes())).strong());
                                         });
@@ -277,7 +289,9 @@ impl ScanPage {
                                         if columns.status {
                                             row.col(|ui| g.in_use_badge(ui));
                                         }
-                                        if row.response().clicked() {
+                                        if row.response().clicked()
+                                            || stop.is_some_and(|s| s.clicked())
+                                        {
                                             flip = Some(n);
                                         }
                                         return;
@@ -303,7 +317,22 @@ impl ScanPage {
                                             });
                                     }
                                 });
+                                let mut stop = None;
                                 row.col(|ui| {
+                                    let label = format!(
+                                        "{}, {}, {}{}",
+                                        widgets::display_text(&c.file_name()),
+                                        c.class.label(),
+                                        format_bytes(c.disk_usage),
+                                        if kept { ", the copy that is kept" } else { "" }
+                                    );
+                                    stop = Some(widgets::row_stop(
+                                        ui,
+                                        label,
+                                        detail == Some(idx),
+                                        select_mode.then_some(c.class.is_selectable()),
+                                        Some(&mut selected[idx]),
+                                    ));
                                     // Files sit under their group.
                                     if by.is_some() {
                                         ui.add_space(theme::space::XL);
@@ -364,7 +393,7 @@ impl ScanPage {
                                         _ => widgets::file_status(ui, c, is_rec(idx)),
                                     });
                                 }
-                                if row.response().clicked() {
+                                if row.response().clicked() || stop.is_some_and(|s| s.clicked()) {
                                     clicked = Some(idx);
                                 }
                             };

@@ -277,7 +277,7 @@ impl LocalScanPage {
                             }
                         } else if let Some(job) = &self.job {
                             ui.spinner();
-                            ui.label(format!("{} files · {} read", job.progress.items(), format_bytes(job.progress.bytes())));
+                            ui.label(format!("{} · {} read", widgets::count(job.progress.items(), "file"), format_bytes(job.progress.bytes())));
                             if ui.button("Cancel").clicked() {
                                 job.progress.cancel();
                             }
@@ -503,8 +503,8 @@ fn report_ui(
             ui.label(RichText::new(title).size(19.0).strong());
             widgets::pill(ui, if incomplete { "Partial" } else { "Finished" }, tone);
         });
-        ui.label(format!("{} files · {} read · {} skipped · {} unreadable · {:.1}s",
-            report.scanned, format_bytes(report.bytes_read), report.skipped, report.issues, report.elapsed.as_secs_f32()));
+        ui.label(format!("{} · {} read · {} skipped · {} unreadable · {:.1}s",
+            widgets::count(report.scanned, "file"), format_bytes(report.bytes_read), report.skipped, report.issues, report.elapsed.as_secs_f32()));
         if ignored > 0 {
             ui.label(format!("{ignored} ignored (still listed below)."));
         }

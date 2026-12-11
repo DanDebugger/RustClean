@@ -60,6 +60,21 @@ impl GroupRow<'_> {
         }
     }
 
+    /// What a screen reader says for the row: its name, whether it is open,
+    /// and what is in it.
+    pub fn accessible_label(&self) -> String {
+        format!(
+            "{}, {}, {}",
+            self.title(),
+            if self.shown.open {
+                "expanded"
+            } else {
+                "collapsed"
+            },
+            self.subtitle(false)
+        )
+    }
+
     /// The group checkbox. Only removable files count, so a group with
     /// none is disabled. Returns the new state when clicked.
     pub fn checkbox(&self, ui: &mut Ui) -> Option<bool> {
@@ -171,6 +186,7 @@ impl GroupRow<'_> {
                     });
                 });
         });
+        widgets::describe(&response, self.accessible_label(), false);
         (response, toggled)
     }
 }

@@ -74,6 +74,33 @@ The sidebar groups the pages:
 It can be collapsed to an icon rail (remembered). Tools you hide in Settings
 move under *More tools*; hiding one never changes what is protected.
 
+**Keyboard.** Everything can be reached without a mouse. Tab and Shift+Tab
+move through the controls, Enter or Space presses the focused one, and the
+focused control is outlined. These shortcuts (⌘ on macOS, Ctrl elsewhere; the
+list is also in Settings) only move around, search and start read-only scans:
+
+| Keys | Does |
+|---|---|
+| ⌘K / Ctrl+K | Opens the command palette |
+| ⌘F / Ctrl+F | Focuses the search field of the current page (nothing happens on pages without one) |
+| Esc | Closes the open dialog or the palette; with none open, leaves selection mode and keeps the selection |
+
+The **command palette** lists the pages you have not hidden (Settings
+included), *Start Smart Scan*, a read-only scan per tool, and the appearance
+(System, Light, Dark). Type to filter, use the arrow keys and Enter, or click.
+It has no command that cleans, restores, purges, quits an app, quarantines,
+removes Docker items, ignores a finding or resets a baseline: those stay on
+their own pages behind their own confirmations. Shortcuts are ignored while a
+dialog is open or you are typing in a text field, and no dialog starts with a
+confirm button focused, so pressing Enter or Space on a fresh dialog never
+confirms it. In selection mode Space selects the focused row (rows that cannot
+be removed ignore it) and Enter opens its details.
+
+Motion is restrained (short fades on hover, selection and dialogs, plus
+progress animations while something runs) and follows the system's reduce
+motion setting or the choice in Settings. When nothing is running the app
+does not repaint continuously.
+
 Cancelling a scan never shows partial results: the previous results and
 selection stay, or the page stays empty.
 

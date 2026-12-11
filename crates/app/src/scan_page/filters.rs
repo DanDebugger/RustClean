@@ -423,7 +423,9 @@ impl ScanPage {
             let search = egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Filter by name or path")
                 .desired_width(search_w.min(ui.available_width().max(search_w)));
-            if ui.add(search).changed() {
+            let search = ui.add(search);
+            let search = crate::shortcuts::search_field(ui.ctx(), search);
+            if search.changed() {
                 changed = true;
             }
             let mut sort = self.sort;

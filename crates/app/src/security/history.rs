@@ -108,8 +108,8 @@ fn baseline_card(ui: &mut Ui, page: &SecurityPage, action: &mut Option<Action>) 
             Some(b) => {
                 ui.add(
                     egui::Label::new(format!(
-                        "{} items · recorded {} · last updated {}",
-                        b.items.len(),
+                        "{} · recorded {} · last updated {}",
+                        widgets::count(b.items.len() as u64, "item"),
                         when(b.created),
                         when(b.updated)
                     ))

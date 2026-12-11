@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 
 use crate::app::RustCleanApp;
 use crate::navigation::Page;
@@ -40,7 +41,7 @@ fn write(path: &Path, bytes: usize) {
         .unwrap();
 }
 
-fn fake_home() -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn fake_home() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let home = rustclean_safety::platform::canonicalize(tmp.path()).unwrap();
     let mb = 1024 * 1024;
@@ -85,7 +86,7 @@ fn fake_home() -> (tempfile::TempDir, PathBuf) {
     (tmp, home)
 }
 
-fn docker_fixture() -> rustclean_containers::DockerReport {
+pub(crate) fn docker_fixture() -> rustclean_containers::DockerReport {
     let usage = serde_json::json!({
         "ContainerUsage": {"TotalCount": 3, "Reclaimable": 17000000, "TotalSize": 17000000, "Items": [
             {"Id": "c1", "Names": ["/web-old"], "Image": "nginx", "ImageID": "img-n", "State": "exited", "Status": "Exited (0) 3 weeks ago", "SizeRw": 9000000}
@@ -262,7 +263,7 @@ fn shoot_views(h: &mut Harness<'_, RustCleanApp>, out: &Path, home: &Path, w: f3
 }
 
 /// A fixture operation log with fake paths. Nothing is read from disk.
-fn history_fixture(home: &Path) -> (rustclean_core::HistoryRead, Vec<PathBuf>) {
+pub(crate) fn history_fixture(home: &Path) -> (rustclean_core::HistoryRead, Vec<PathBuf>) {
     use rustclean_core::{HistoryEntry, HistoryKind, HistoryOutcome};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -378,7 +379,7 @@ fn history_fixture(home: &Path) -> (rustclean_core::HistoryRead, Vec<PathBuf>) {
 
 /// Startup items and processes that do not exist, with the detections the
 /// rules would report for them.
-fn audit_fixture(with_signals: bool) -> crate::security::Audit {
+pub(crate) fn audit_fixture(with_signals: bool) -> crate::security::Audit {
     use rustclean_security::rules::{persistence as per, process as proc};
     use rustclean_security::{
         Change, Detection, EvidenceKind, Finding, PersistenceItem, PersistenceReport,
@@ -594,7 +595,7 @@ fn audit_fixture(with_signals: bool) -> crate::security::Audit {
 
 /// A real file check of two harmless scripts written into the fake home: one
 /// can be quarantined, one is in a protected folder.
-fn file_scan_fixture(home: &Path) -> rustclean_security::LocalScanReport {
+pub(crate) fn file_scan_fixture(home: &Path) -> rustclean_security::LocalScanReport {
     let scripts = [
         "Downloads/tools/.setup.sh",
         "Downloads/tools/repo/.git/.hook.sh",
@@ -610,7 +611,7 @@ fn file_scan_fixture(home: &Path) -> rustclean_security::LocalScanReport {
     .unwrap()
 }
 
-fn protection_fixture() -> rustclean_security::ProtectionReport {
+pub(crate) fn protection_fixture() -> rustclean_security::ProtectionReport {
     use rustclean_security::{ProtectionCheck, ProtectionStatus};
     let check = |name: &str, status, detail: &str, informational| ProtectionCheck {
         name: name.into(),
@@ -843,7 +844,7 @@ fn shoot_security(h: &mut Harness<'_, RustCleanApp>, out: &Path, home: &Path, w:
 
 /// Made-up quarantine sessions: one with names from the log, one without,
 /// one already emptied.
-fn quarantine_fixture(app: &mut crate::app::Loaded, home: &Path) {
+pub(crate) fn quarantine_fixture(app: &mut crate::app::Loaded, home: &Path) {
     use rustclean_safety::QuarantineSession;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -873,7 +874,7 @@ fn quarantine_fixture(app: &mut crate::app::Loaded, home: &Path) {
     app.quarantine.set_sessions_for_test(sessions, names);
 }
 
-fn folder_fixture(home: &Path) -> Vec<rustclean_storage::FolderSize> {
+pub(crate) fn folder_fixture(home: &Path) -> Vec<rustclean_storage::FolderSize> {
     [
         ("Library", 42_000_000_000, true),
         ("Projects", 18_000_000_000, true),
@@ -897,7 +898,7 @@ fn folder_fixture(home: &Path) -> Vec<rustclean_storage::FolderSize> {
 }
 
 /// Everything the monitoring and protection pages show, made up.
-fn monitoring_fixtures(h: &mut Harness<'_, RustCleanApp>, home: &Path) {
+pub(crate) fn monitoring_fixtures(h: &mut Harness<'_, RustCleanApp>, home: &Path) {
     let s = h.state_mut().state.as_mut().unwrap();
     s.monitor = None;
     s.pin_disk_for_test(crate::dashboard::DiskInfo {
@@ -1012,7 +1013,131 @@ fn monitoring_and_protection_pages_fit_the_narrowest_window() {
     }
 }
 
-fn wait_idle(h: &mut Harness<'_, RustCleanApp>) {
+/// Every page, and the dialogs and modes that add text, at the narrowest
+/// supported window: nothing reaches past the right edge.
+#[test]
+fn every_page_fits_the_narrowest_window() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (_tmp, home) = fake_home();
+    let mut preferences = crate::prefs::Preferences::everything();
+    preferences.motion = crate::prefs::MotionPref::Off;
+    crate::prefs::save(&home, &preferences).unwrap();
+    let app_home = home.clone();
+    let mut h = Harness::builder()
+        .with_size([360.0, 560.0])
+        .build_eframe(move |cc| RustCleanApp::with_home(cc, Some(app_home.clone())));
+    h.step();
+    monitoring_fixtures(&mut h, &home);
+    let ctx = h.ctx.clone();
+    {
+        let s = h.state_mut().state.as_mut().unwrap();
+        s.junk.start_scan(&ctx);
+        s.app_caches.start_scan(&ctx);
+        s.browser.start_scan(&ctx);
+        s.developer.start_scan(&ctx);
+        s.large_files.start_scan(&ctx);
+        s.duplicates.start_scan(&ctx);
+        s.leftovers.start_scan(&ctx);
+        s.storage.start_overview(&ctx);
+        s.security.set_results_for_test(
+            Some(audit_fixture(true)),
+            Some(file_scan_fixture(&home)),
+            Some(protection_fixture()),
+        );
+        s.docker.set_report_for_test(docker_fixture());
+    }
+    wait_idle(&mut h);
+
+    let check = |h: &mut Harness<'_, RustCleanApp>, what: &str| {
+        for _ in 0..4 {
+            h.step();
+        }
+        for node in h.root().children_recursive() {
+            let node = node.accesskit_node();
+            if node.role() == egui::accesskit::Role::TextRun {
+                continue;
+            }
+            if let Some(r) = node.bounding_box() {
+                assert!(
+                    r.x1 <= 361.0,
+                    "{what}: {:?} {:?} ends at {}",
+                    node.role(),
+                    node.label().or_else(|| node.value()),
+                    r.x1
+                );
+            }
+        }
+    };
+    for page in crate::navigation::all_pages() {
+        h.state_mut().page = page;
+        check(&mut h, &format!("{page:?}"));
+    }
+    // Selection mode, the details dialog and the confirmation of each
+    // cleanup page.
+    for page in [
+        Page::JunkCleaner,
+        Page::AppCaches,
+        Page::BrowserCleaner,
+        Page::DeveloperCleaner,
+        Page::LargeFiles,
+        Page::DuplicateFinder,
+        Page::AppCleaner,
+    ] {
+        h.state_mut().page = page;
+        fn pick<'a>(
+            h: &'a mut Harness<'_, RustCleanApp>,
+            page: Page,
+        ) -> &'a mut crate::scan_page::ScanPage {
+            let s = h.state_mut().state.as_mut().unwrap();
+            match page {
+                Page::JunkCleaner => &mut s.junk,
+                Page::AppCaches => &mut s.app_caches,
+                Page::BrowserCleaner => &mut s.browser,
+                Page::DeveloperCleaner => &mut s.developer,
+                Page::LargeFiles => &mut s.large_files,
+                Page::DuplicateFinder => &mut s.duplicates,
+                _ => &mut s.leftovers,
+            }
+        }
+        pick(&mut h, page).select_for_test(3);
+        check(&mut h, &format!("{page:?} selecting"));
+        pick(&mut h, page).detail_for_test(true);
+        check(&mut h, &format!("{page:?} details"));
+        pick(&mut h, page).detail_for_test(false);
+        pick(&mut h, page).open_confirm();
+        check(&mut h, &format!("{page:?} confirm"));
+        pick(&mut h, page).close_confirm_for_test();
+        pick(&mut h, page).view_for_test(None, true);
+    }
+    h.state_mut().page = Page::Docker;
+    fn docker<'a>(h: &'a mut Harness<'_, RustCleanApp>) -> &'a mut crate::docker_page::DockerPage {
+        &mut h.state_mut().state.as_mut().unwrap().docker
+    }
+    docker(&mut h).view_for_test(true);
+    check(&mut h, "docker selecting");
+    docker(&mut h).detail_for_test(true);
+    check(&mut h, "docker details");
+    docker(&mut h).detail_for_test(false);
+    docker(&mut h).open_confirm_for_test();
+    check(&mut h, "docker confirm");
+    // The command palette, empty and filtered.
+    h.key_press(egui::Key::Escape);
+    h.state_mut().page = Page::Dashboard;
+    h.state_mut().palette.open();
+    check(&mut h, "palette");
+    h.get_by_label("Command palette search").type_text("scan");
+    check(&mut h, "palette filtered");
+    // Guided Start.
+    h.key_press(egui::Key::Escape);
+    for step in 1..=3 {
+        let state = h.state_mut().state.as_mut().unwrap();
+        state.prefs.onboarded = false;
+        state.onboarding_step = step;
+        check(&mut h, &format!("guided {step}"));
+    }
+}
+
+pub(crate) fn wait_idle(h: &mut Harness<'_, RustCleanApp>) {
     let start = Instant::now();
     loop {
         h.step();
@@ -1063,6 +1188,10 @@ fn ui_snapshots() {
         shoot_both(&mut harness, &out, "dashboard-idle", w);
         harness.state_mut().page = Page::SmartScan;
         shoot_both(&mut harness, &out, "smartscan-before", w);
+        // A cleanup page before its first scan, and while it scans.
+        harness.state_mut().page = Page::LargeFiles;
+        shoot_both(&mut harness, &out, "largefiles-empty", w);
+        harness.state_mut().page = Page::SmartScan;
         let release = harness
             .state_mut()
             .state
@@ -1071,6 +1200,9 @@ fn ui_snapshots() {
             .large_files
             .hold_scan_for_test();
         shoot_both(&mut harness, &out, "smartscan-running", w);
+        harness.state_mut().page = Page::LargeFiles;
+        shoot_both(&mut harness, &out, "largefiles-loading", w);
+        harness.state_mut().page = Page::SmartScan;
         drop(release);
         wait_idle(&mut harness);
 
@@ -1190,6 +1322,7 @@ fn ui_snapshots() {
         shoot_views(&mut harness, &out, &home, w);
 
         harness.state_mut().page = Page::Docker;
+        shoot_both(&mut harness, &out, "docker", w);
         harness
             .state_mut()
             .state
@@ -1267,6 +1400,37 @@ fn ui_snapshots() {
         harness.ctx.set_theme(egui::ThemePreference::Dark);
         shoot(&mut harness, &out, "settings-dark", w);
         harness.ctx.set_theme(egui::ThemePreference::Light);
+        // The shortcuts list sits below the fold.
+        harness.get_by_label("Keyboard shortcuts").scroll_to_me();
+        shoot_both(&mut harness, &out, "settings-shortcuts", w);
+
+        // The command palette: everything, then filtered.
+        harness.state_mut().page = Page::Dashboard;
+        harness.state_mut().palette.open();
+        shoot_both(&mut harness, &out, "palette", w);
+        harness
+            .get_by_label("Command palette search")
+            .type_text("scan");
+        shoot_both(&mut harness, &out, "palette-filtered", w);
+        harness.key_press(egui::Key::Escape);
+        shoot(&mut harness, &out, "palette-closed", w);
+
+        // Keyboard focus rings: a navigation row (wide windows) and a file.
+        if w >= crate::shell::SIDEBAR_MIN_WINDOW {
+            harness.get_by_label_contains("Junk Cleaner page").focus();
+            shoot_both(&mut harness, &out, "focus-nav", w);
+        }
+        harness.state_mut().page = Page::JunkCleaner;
+        junk(&mut harness).view_for_test(None, true);
+        shoot(&mut harness, &out, "focus-before", w);
+        let focused = harness
+            .query_all_by_label_contains(", Safe, ")
+            .next()
+            .map(|row| row.focus())
+            .is_some();
+        if focused {
+            shoot_both(&mut harness, &out, "focus-file", w);
+        }
 
         // The sidebar collapsed to its icon rail (wide windows only).
         if w >= crate::shell::SIDEBAR_MIN_WINDOW {

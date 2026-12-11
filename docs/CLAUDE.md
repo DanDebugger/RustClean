@@ -177,6 +177,18 @@ and only after raising `rust-version`. Windows release builds need
   `card_grid` for card rows; `ui.columns` misbehaved at one column (a card
   disappeared). Wrap long text (`Label::wrap`), truncate single-line labels
   next to a value, and use `horizontal_wrapped` for button rows.
+- **Keyboard and focus.** Key bindings live in `shortcuts.rs` and the command
+  palette in `palette.rs`. The palette's `Action` may only navigate, start a
+  read-only scan or change the appearance: never add a variant that cleans,
+  restores, purges, quits an app, quarantines, removes Docker items, ignores a
+  finding or resets a baseline (a test enforces this). Shortcuts must stay
+  ignored while a dialog is open or a text field has focus. Custom clickable
+  widgets must be focusable, draw `components::focus_ring` and carry
+  `widget_info` (`widgets::describe`; table rows use `widgets::row_stop`).
+  Never give initial focus to a confirm or destructive button. List new
+  shortcuts in `shortcuts::list` (shown in Settings) and in tooltips with
+  `shortcuts::tip`. Animate only through `motion.rs`, and never request
+  continuous repaints while idle.
 - **Cleanup pages** (`scan_page/`): don't count or group candidates per frame
   (use `stats.rs`), and never reorder `candidates`, `selected` or
   `recommended`; sort the visible indices.

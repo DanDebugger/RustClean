@@ -19,8 +19,10 @@ const ROW_H: f32 = 30.0;
 /// Shorter windows drop the disk card so the page list keeps its space.
 const DISK_CARD_MIN_WINDOW_H: f32 = 700.0;
 
-/// Draws the navigation panel for the current window width.
-pub fn navigation(ui: &mut Ui, page: &mut Page, state: Option<&mut Loaded>) {
+/// Draws the navigation panel for the current window width. Returns true when
+/// the user asked for the command palette with its button.
+pub fn navigation(ui: &mut Ui, page: &mut Page, state: Option<&mut Loaded>) -> bool {
+    let mut palette_requested = false;
     let p = palette(ui);
     let width = ui.ctx().content_rect().width();
     let frame = egui::Frame::new()
@@ -30,9 +32,9 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, state: Option<&mut Loaded>) {
         egui::Panel::top("topnav")
             .frame(frame.inner_margin(Margin::symmetric(14, 8)))
             .show(ui, |ui| {
-                top_bar(ui, page, state.as_deref().map(|s| &s.prefs))
+                palette_requested = top_bar(ui, page, state.as_deref().map(|s| &s.prefs));
             });
-        return;
+        return palette_requested;
     }
     let collapsed = state.as_ref().is_some_and(|s| s.prefs.sidebar_collapsed);
     let (panel_w, side) = if collapsed {
@@ -51,13 +53,29 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, state: Option<&mut Loaded>) {
             brand_header(ui, collapsed);
             // The footer is laid out first, so the page list gets exactly
             // the height that is left and scrolls inside it.
-            toggle = footer(ui, state.as_deref(), collapsed);
+            let (collapse, palette) = footer(ui, state.as_deref(), collapsed);
+            toggle = collapse;
+            palette_requested = palette;
             page_list(ui, page, state.as_deref(), collapsed);
         });
     if toggle && let Some(state) = state {
         state.prefs.sidebar_collapsed = !collapsed;
         save_prefs(state);
     }
+    palette_requested
+}
+
+/// The button that opens the command palette; its tooltip shows the keys.
+fn palette_button(ui: &mut Ui) -> bool {
+    let label = crate::shortcuts::tip(ui.ctx(), "Command palette", crate::shortcuts::PALETTE);
+    let text = RichText::new(icon::MAGNIFYING_GLASS)
+        .size(size::HEADING)
+        .color(palette(ui).text2);
+    let resp = ui
+        .add(egui::Button::new(text).min_size(egui::vec2(30.0, 26.0)))
+        .on_hover_text(&label);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+    resp.clicked()
 }
 
 fn brand_mark(ui: &mut Ui) {
@@ -94,11 +112,12 @@ fn brand_header(ui: &mut Ui, collapsed: bool) {
     ui.add_space(space::XS);
 }
 
-/// Disk card, appearance control and the collapse button. Returns true when
-/// the collapse button was clicked.
-fn footer(ui: &mut Ui, state: Option<&Loaded>, collapsed: bool) -> bool {
+/// Disk card, appearance control and the collapse button. Returns whether
+/// the collapse button and the palette button were clicked.
+fn footer(ui: &mut Ui, state: Option<&Loaded>, collapsed: bool) -> (bool, bool) {
     let tall = ui.ctx().content_rect().height() >= DISK_CARD_MIN_WINDOW_H;
     let mut toggle = false;
+    let mut palette_requested = false;
     egui::Panel::bottom("sidebar_footer")
         .frame(egui::Frame::new().inner_margin(Margin {
             top: 8,
@@ -107,6 +126,7 @@ fn footer(ui: &mut Ui, state: Option<&Loaded>, collapsed: bool) -> bool {
         .show(ui, |ui| {
             if collapsed {
                 ui.vertical_centered(|ui| {
+                    palette_requested = palette_button(ui);
                     theme::appearance_cycle_button(ui);
                     toggle = collapse_button(ui, true);
                 });
@@ -120,10 +140,11 @@ fn footer(ui: &mut Ui, state: Option<&Loaded>, collapsed: bool) -> bool {
                 theme::appearance_switch(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     toggle = collapse_button(ui, false);
+                    palette_requested = palette_button(ui);
                 });
             });
         });
-    toggle
+    (toggle, palette_requested)
 }
 
 fn collapse_button(ui: &mut Ui, collapsed: bool) -> bool {
@@ -289,18 +310,21 @@ fn nav_item(ui: &mut Ui, page: Page, active: bool, mark: Option<Mark>, collapsed
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
+    // Fills ease in and out (instant with reduced motion).
+    let selected = crate::motion::toggle(ui, resp.id.with("selected"), active);
+    let hover = crate::motion::toggle(ui, resp.id.with("hover"), resp.hovered() && !active);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let corner = CornerRadius::same(radius::CONTROL);
         if active {
-            painter.rect_filled(rect, corner, p.accent_soft);
+            painter.rect_filled(rect, corner, p.accent_soft.gamma_multiply(selected));
             let bar = Rect::from_min_max(
                 egui::pos2(rect.left(), rect.top() + 6.0),
                 egui::pos2(rect.left() + 3.0, rect.bottom() - 6.0),
             );
             painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-        } else if resp.hovered() {
-            painter.rect_filled(rect, corner, p.surface2);
+        } else if hover > 0.0 {
+            painter.rect_filled(rect, corner, p.surface2.gamma_multiply(hover));
         }
         let fg = if active { p.accent } else { p.text2 };
         let icon_x = if collapsed {
@@ -372,7 +396,9 @@ fn nav_item(ui: &mut Ui, page: Page, active: bool, mark: Option<Mark>, collapsed
 }
 
 /// Compact navigation for narrow windows: brand plus a page picker.
-fn top_bar(ui: &mut Ui, current: &mut Page, prefs: Option<&Preferences>) {
+/// Returns true when the palette button was clicked.
+fn top_bar(ui: &mut Ui, current: &mut Page, prefs: Option<&Preferences>) -> bool {
+    let mut palette_requested = false;
     let p = palette(ui);
     let shown = |page: Page| prefs.is_none_or(|p| p.visible(page));
     let entry = |page: Page| format!("{}  {}", page.icon(), page.title());
@@ -384,11 +410,13 @@ fn top_bar(ui: &mut Ui, current: &mut Page, prefs: Option<&Preferences>) {
                 .size(size::HEADING)
                 .color(p.text),
         );
+        palette_requested = palette_button(ui);
         theme::appearance_cycle_button(ui);
         // The picker takes what is left.
         let w = (ui.available_width() - 8.0).clamp(120.0, 220.0);
         egui::ComboBox::from_id_salt("page_picker")
             .selected_text(entry(*current))
+            .truncate()
             .width(w)
             .height(420.0)
             .show_ui(ui, |ui| {
@@ -410,6 +438,7 @@ fn top_bar(ui: &mut Ui, current: &mut Page, prefs: Option<&Preferences>) {
                 }
             });
     });
+    palette_requested
 }
 
 #[cfg(test)]

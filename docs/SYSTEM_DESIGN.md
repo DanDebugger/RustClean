@@ -70,7 +70,7 @@ change a type or flow, update its card and this file in the same change
 `shell.rs` draws the navigation: a grouped sidebar (collapsible to an icon
 rail, saved as the optional preference line `sidebar=collapsed`) or, below an
 860 px window, a page picker. `navigation.rs` holds the pages and groups.
-Settings is one page with Preferences, Protection and About sections. Hidden
+Settings is one page with Preferences, Keyboard shortcuts, Protection and About sections. Hidden
 tools are listed under *More tools*; visibility is display-only and never
 reaches `ProtectionRules`.
 
@@ -405,6 +405,47 @@ Guards:
   (0700) that is protected from cleanup. It is loaded at start-up, and
   missing or invalid content falls back to System.
 
+## 8b. Feature: keyboard, command palette and accessibility
+
+Presentation only: nothing here reaches `core::Cleaner` or any other
+module.
+
+* `shortcuts.rs` owns the key bindings (Cmd/Ctrl+K palette, Cmd/Ctrl+F search,
+  Esc). They are read once per frame in `app.rs` and are ignored while a
+  modal layer or menu is open or a text field has focus (`shortcuts::blocked`).
+  Escape for dialogs is egui's own modal handling (`Modal::should_close`, top
+  dialog first); `shortcuts::take_escape` only claims it, when nothing else
+  could use it, to leave selection mode (the selection is kept).
+* Cmd/Ctrl+F sets a one-frame request; the page's search field takes it when
+  it is drawn (`shortcuts::search_field`), and the app clears it at the end of
+  the frame so a page without a search field does nothing and nothing carries
+  over.
+* `palette.rs`: `Action` is `Go(Page)`, `StartSmartScan`, `ScanPage(Page)` and
+  `Appearance(ThemePreference)`, and no other. Each only navigates, starts the
+  same read-only scan as the page's own button (a no-op while that page is
+  busy) or sets the appearance, which the app saves as before. A test matches
+  every variant without a wildcard, so a new one cannot be added by accident.
+  Hidden tools are not listed.
+* Focus. Custom clickable widgets (navigation rows, list rows, cards, group
+  rows, session cards) are focusable, draw `components::focus_ring` and say
+  what they are with `widget_info` (`widgets::describe`; state such as
+  "expanded" is in the label). Tables have one Tab stop per row
+  (`widgets::row_stop`), not one per cell. Dialogs open with nothing focused,
+  so Enter or Space on a fresh dialog presses nothing: a destructive button
+  is never focused first (tests: cleanup, Docker, purge and quit dialogs).
+  In selection mode Space on a row toggles it if it is removable and does
+  nothing on a locked one.
+* Motion: `motion::set` also sets egui's `animation_time` (hover and dialog
+  fades, 0.12 s) to 0 when motion is off, and `motion::toggle` eases custom
+  hover and selection fills. Animations never delay or block a scan, cancel or
+  cleanup.
+* Idle: with nothing running no page requests an immediate repaint
+  (`keyboard_tests::an_idle_app_does_not_repaint_continuously_on_any_page`
+  checks every page, with motion on and off). The only periodic wake-ups are
+  the 3 s disk and warning refresh, and the memory sampler, which wakes the UI
+  only while the Memory page or Dashboard is shown (every second on Memory,
+  every 10 s on the Dashboard).
+
 ## 8a. Feature: Cleanup history
 
 A read-only page over `operations.jsonl` (Protection group, after Quarantine;
@@ -510,8 +551,15 @@ with `File::open`, and the page holds no `Remover`, `ApprovedPlan` or `Cleaner`.
   `history_page.rs`: empty, loading and error states; Escape cancels the quit
   dialog; cancelling a purge keeps the files; restore conflicts are shown;
   using Cleanup History changes nothing on disk.
-* `ui_snapshots.rs` (not ignored): the monitoring, protection and settings
-  pages fit a 360 px wide window.
+* `ui_snapshots.rs` (not ignored): every page, and the selection mode,
+  detail and confirmation dialogs, the palette and Guided Start, fit a 360 px
+  wide window.
+* `keyboard_tests.rs`: the palette (open, filter, arrows, Enter, Escape,
+  appearance, Smart Scan, hidden tools), shortcuts ignored under a dialog or in
+  a text field, Cmd/Ctrl+F, Escape order, Enter and Space on fresh Docker,
+  purge and quit dialogs, keyboard navigation, no idle repaint loop.
+  `scan_page/flow_tests.rs`: row and card focus stops and labels, Space on
+  locked rows, Enter and Space on a fresh cleanup confirmation.
 * Visual: `cargo test -p rustclean -- --ignored ui_snapshots` renders the
   pages, dialogs and dark mode at 1280, 900, 390 and 1093×614.
 

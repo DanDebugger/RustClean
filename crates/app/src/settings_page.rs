@@ -28,6 +28,13 @@ pub fn ui(ui: &mut Ui, state: &mut Loaded) {
             ui.add_space(space::XXL);
             section_header(
                 ui,
+                "Keyboard shortcuts",
+                Some("Shortcuts only move around, search and start read-only scans. Nothing is cleaned, restored or removed from the keyboard without its own confirmation."),
+            );
+            card(ui, shortcuts);
+            ui.add_space(space::XXL);
+            section_header(
+                ui,
                 "Protection",
                 Some(
                     "RustClean never removes anything in these locations, nor any folder that contains them:",
@@ -106,6 +113,16 @@ fn display(ui: &mut Ui, state: &mut Loaded) {
     if ui.button("Revisit Guided Start →").clicked() {
         state.prefs.onboarded = false;
         state.onboarding_step = 1;
+    }
+}
+
+fn shortcuts(ui: &mut Ui) {
+    let p = palette(ui);
+    for (what, keys) in crate::shortcuts::list(ui.ctx()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(keys).strong().monospace().color(p.text));
+            ui.add(egui::Label::new(what).wrap());
+        });
     }
 }
 

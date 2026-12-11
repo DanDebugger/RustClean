@@ -257,6 +257,16 @@ impl ScanPage {
         self.error.is_some()
     }
 
+    /// Whether the list shows checkboxes and the action bar.
+    pub fn is_selecting(&self) -> bool {
+        self.select_mode
+    }
+
+    /// Back to browsing, like the "Done" button. The selection is kept.
+    pub fn leave_select_mode(&mut self) {
+        self.select_mode = false;
+    }
+
     pub fn is_busy(&self) -> bool {
         self.scan_job.is_some() || self.clean_job.is_some()
     }
@@ -823,7 +833,7 @@ impl ScanPage {
                     let (text, tip) = if self.select_mode {
                         (
                             format!("{}  Done", egui_phosphor::regular::CHECK),
-                            "Leave selection mode (your selection is kept)",
+                            "Leave selection mode (Esc). Your selection is kept.",
                         )
                     } else {
                         (
@@ -847,8 +857,8 @@ impl ScanPage {
         if let Some(job) = &self.scan_job {
             ui.label(
                 RichText::new(format!(
-                    "Scanning… {} files, {}",
-                    job.progress.items(),
+                    "Scanning… {}, {}",
+                    widgets::count(job.progress.items(), "file"),
                     format_bytes(job.progress.bytes())
                 ))
                 .color(p.muted),

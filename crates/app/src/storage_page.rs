@@ -232,8 +232,8 @@ impl StoragePage {
                 loading_state(
                     ui,
                     &format!(
-                        "{} files · {}",
-                        j.progress.items(),
+                        "{} · {}",
+                        widgets::count(j.progress.items(), "file"),
                         format_bytes(j.progress.bytes())
                     ),
                 );
@@ -297,8 +297,8 @@ impl StoragePage {
                 loading_state(
                     ui,
                     &format!(
-                        "Analyzing… {} files · {}",
-                        j.progress.items(),
+                        "Analyzing… {} · {}",
+                        widgets::count(j.progress.items(), "file"),
                         format_bytes(j.progress.bytes())
                     ),
                 );

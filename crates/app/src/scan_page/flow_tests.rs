@@ -1107,3 +1107,127 @@ fn module_details_never_show_direction_overrides() {
     h.get_by_label("evilgpj");
     assert_eq!(h.query_all_by_label_contains("\u{202E}").count(), 0);
 }
+
+// ----- Keyboard: focus, activation and locked rows -----
+
+/// The page's keyboard stop for a file: the row (wide) or card (narrow).
+fn stop<'a>(h: &'a Harness<'_, (ScanPage, f32)>, name: &str) -> egui_kittest::Node<'a> {
+    // Leaked so the node can outlive the query text; tests are short-lived.
+    let label: &'static str = Box::leak(format!("{name}, ").into_boxed_str());
+    h.get_by_label_contains(label)
+}
+
+#[test]
+fn a_table_row_is_one_labelled_keyboard_stop_that_opens_with_enter() {
+    let mut h = open(mixed(), 1280.0, 860.0);
+    // One stop per file, not one per cell.
+    assert_eq!(h.query_all_by_label_contains("old.log, ").count(), 1);
+    let row = stop(&h, "old.log");
+    assert_eq!(row.accesskit_node().role(), egui::accesskit::Role::Button);
+    assert!(row.accesskit_node().label().unwrap().contains("Safe"));
+    row.focus();
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(h.state().0.detail, Some(0));
+}
+
+#[test]
+fn a_file_card_is_a_labelled_keyboard_stop_that_opens_with_enter() {
+    let mut h = open(mixed(), 390.0, 844.0);
+    let card = stop(&h, "new.log");
+    assert_eq!(card.accesskit_node().role(), egui::accesskit::Role::Button);
+    card.focus();
+    settle(&mut h);
+    h.key_press(egui::Key::Space);
+    settle(&mut h);
+    assert_eq!(h.state().0.detail, Some(1));
+}
+
+#[test]
+fn space_selects_a_removable_row_and_does_nothing_on_a_locked_one() {
+    let mut p = mixed();
+    p.select_mode = true;
+    let mut h = open(p, 1280.0, 860.0);
+    // Locked: Unknown, Protected. Space does not select, open or anything.
+    for locked in ["what.bin", "id.key"] {
+        stop(&h, locked).focus();
+        settle(&mut h);
+        h.key_press(egui::Key::Space);
+        settle(&mut h);
+        let p = &h.state().0;
+        assert!(p.selected.iter().all(|s| !s), "{locked} was selected");
+        assert_eq!(p.detail, None, "{locked} opened");
+        assert!(p.confirm.is_none() && p.clean_job.is_none());
+    }
+    // Removable: Space flips the selection, Enter opens the details.
+    stop(&h, "new.log").focus();
+    settle(&mut h);
+    h.key_press(egui::Key::Space);
+    settle(&mut h);
+    assert_eq!(selected_names(&h.state().0), ["new.log"]);
+    assert_eq!(h.state().0.detail, None);
+    h.key_press(egui::Key::Space);
+    settle(&mut h);
+    assert!(selected_names(&h.state().0).is_empty());
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(h.state().0.detail, Some(1));
+}
+
+#[test]
+fn leaving_selection_mode_keeps_the_selection() {
+    let mut p = mixed();
+    p.select_for_test(2);
+    assert!(p.is_selecting());
+    p.leave_select_mode();
+    assert!(!p.is_selecting());
+    assert_eq!(selected_names(&p), ["new.log", "old.log"]);
+}
+
+/// A confirmation never starts with a button the user could trigger by
+/// accident: Enter and Space on a freshly opened dialog do nothing.
+#[test]
+fn enter_or_space_on_a_fresh_cleanup_confirmation_does_not_clean() {
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        let mut p = mixed();
+        p.selected[0] = true;
+        p.selected[1] = true;
+        p.open_confirm();
+        let mut h = open(p, 900.0, 860.0);
+        h.key_press(key);
+        settle(&mut h);
+        h.key_press(key);
+        settle(&mut h);
+        let p = &h.state().0;
+        assert!(p.confirm.is_some(), "{key:?} closed the dialog");
+        assert!(
+            p.clean_job.is_none() && p.result.is_none(),
+            "{key:?} cleaned"
+        );
+    }
+}
+
+/// The keyboard route to a cleanup: focus "Clean N selected…", press Enter
+/// to open the dialog, then Enter again. The second press must not clean.
+#[test]
+fn opening_the_confirmation_with_the_keyboard_does_not_confirm_it() {
+    let mut p = mixed();
+    p.select_for_test(2);
+    let mut h = open(p, 1280.0, 860.0);
+    h.get_by_label_contains("Clean 2 selected").focus();
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        h.state().0.confirm.is_some(),
+        "Enter should open the dialog"
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.key_press(egui::Key::Space);
+    settle(&mut h);
+    let p = &h.state().0;
+    assert!(p.confirm.is_some());
+    assert!(p.clean_job.is_none() && p.result.is_none());
+}

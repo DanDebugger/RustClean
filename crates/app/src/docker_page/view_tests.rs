@@ -154,8 +154,7 @@ fn removing_needs_both_acknowledgements() {
         "Review is not ticked yet"
     );
 
-    h.get_by_label("I checked the 1 items marked Review")
-        .click();
+    h.get_by_label("I checked the 1 item marked Review").click();
     settle(&mut h);
     assert!(!disabled(&h, "Remove permanently"));
 

@@ -434,7 +434,7 @@ fn groups_ui(
                         if g.detections.len() > 1 {
                             widgets::pill(
                                 ui,
-                                format!("{} items", g.detections.len()),
+                                widgets::count(g.detections.len() as u64, "item"),
                                 Tone::Unknown,
                             );
                         }
