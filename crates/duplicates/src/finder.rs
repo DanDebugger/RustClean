@@ -128,8 +128,22 @@ pub fn find_duplicates(candidates: &[Candidate], progress: &Progress) -> Vec<Dup
 
 /// Replaces the report's candidates with duplicate copies only, labelled by
 /// set, keeping one protected copy per set.
+///
+/// A cancelled walk or comparison yields no candidates: a partial result may
+/// list files that were never matched, or sets without their kept copy.
 pub fn mark_duplicates(report: ScanReport, progress: &Progress) -> ScanReport {
-    let groups = find_duplicates(&report.candidates, progress);
+    let groups = if report.cancelled {
+        Vec::new()
+    } else {
+        find_duplicates(&report.candidates, progress)
+    };
+    if report.cancelled || progress.is_cancelled() {
+        return ScanReport {
+            candidates: Vec::new(),
+            cancelled: true,
+            ..report
+        };
+    }
     let mut out = Vec::new();
     for (n, g) in groups.iter().enumerate() {
         let kept_path = report.candidates[g.members[0]].path.clone();
@@ -295,5 +309,46 @@ mod tests {
                 .iter()
                 .all(|f| f.0 != "near.bin" && f.0 != "unique.bin")
         );
+    }
+
+    /// Two identical files and one unrelated file, as the walk reports them.
+    fn walked(home: &Path) -> ScanReport {
+        let dl = home.join("Downloads");
+        fs::create_dir_all(&dl).unwrap();
+        fs::write(dl.join("a.bin"), vec![7u8; 2000]).unwrap();
+        fs::write(dl.join("b.bin"), vec![7u8; 2000]).unwrap();
+        fs::write(dl.join("unique.bin"), vec![1u8; 3000]).unwrap();
+        let mut m = DuplicatesModule::new(home.to_path_buf());
+        m.min_size = 1000;
+        Scanner::new(ProtectionRules::for_home(home)).scan(
+            m.prepare_scan().targets,
+            None,
+            &Progress::new(),
+        )
+    }
+
+    #[test]
+    fn a_cancelled_walk_offers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(tmp.path()).unwrap();
+        let mut report = walked(&home);
+        assert_eq!(report.candidates.len(), 3);
+        report.cancelled = true;
+        let out = mark_duplicates(report, &Progress::new());
+        assert!(out.cancelled);
+        assert!(out.candidates.is_empty());
+    }
+
+    #[test]
+    fn cancelling_during_comparison_offers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(tmp.path()).unwrap();
+        let report = walked(&home);
+        assert!(!report.cancelled);
+        let progress = Progress::new();
+        progress.cancel();
+        let out = mark_duplicates(report, &progress);
+        assert!(out.cancelled);
+        assert!(out.candidates.is_empty());
     }
 }

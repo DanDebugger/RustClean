@@ -4,17 +4,27 @@
 // Debug builds keep the console so `cargo run` still shows logs.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod activity;
 mod antivirus_page;
 mod app;
+mod components;
 mod dashboard;
 mod docker_page;
+mod history_page;
 mod jobs;
+mod local_scan_page;
+mod memory_page;
+mod motion;
 mod navigation;
+mod prefs;
+mod quarantine_page;
 mod scan_page;
-mod security_page;
+mod security;
+mod settings_page;
+mod shell;
 mod smart_scan;
+mod storage_page;
 mod theme;
-mod tool_pages;
 #[cfg(test)]
 mod ui_snapshots;
 mod widgets;

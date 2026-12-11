@@ -2,6 +2,7 @@
 
 pub mod analyzer;
 pub mod large_files;
+pub mod overview;
 
 pub use analyzer::{FolderSize, folder_sizes};
 pub use large_files::{

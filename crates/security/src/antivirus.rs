@@ -1,8 +1,8 @@
 //! Built-in protection status (antivirus, Gatekeeper, Defender, ...).
 //!
-//! RustClean is not an antivirus engine. This only *reports* whether the
-//! protection the operating system ships (or a registered third-party
-//! antivirus) is switched on. Everything here is read-only: external tools are
+//! This only *reports* whether the protection the operating system ships
+//! (or a registered third-party antivirus) is switched on. RustClean's own
+//! local scanner is separate. Everything here is read-only: external tools are
 //! run by absolute path with a hard timeout and their output is only parsed.
 
 use std::io::Read;
@@ -55,8 +55,7 @@ impl ProtectionReport {
 /// cold start alone can take several seconds on Windows.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
 
-const NOT_AN_ANTIVIRUS_NOTE: &str =
-    "RustClean does not scan files for viruses; it reports what your system already provides.";
+const NOT_AN_ANTIVIRUS_NOTE: &str = "These checks report system protections. RustClean's own on-demand file scan is in the other tab.";
 
 fn check(name: &str, status: ProtectionStatus, detail: impl Into<String>) -> ProtectionCheck {
     ProtectionCheck {
@@ -69,9 +68,15 @@ fn check(name: &str, status: ProtectionStatus, detail: impl Into<String>) -> Pro
 
 /// Checks the built-in protection of this machine. Blocking; never panics.
 pub fn scan_protection() -> ProtectionReport {
+    scan_protection_with_progress(None)
+}
+
+pub fn scan_protection_with_progress(
+    progress: Option<&rustclean_core::Progress>,
+) -> ProtectionReport {
     let mut report = ProtectionReport::default();
     if cfg!(target_os = "macos") {
-        report.checks = macos_checks();
+        report.checks = macos_checks(progress);
     } else if cfg!(target_os = "windows") {
         report.checks = windows_checks();
     } else if cfg!(target_os = "linux") {
@@ -155,9 +160,13 @@ fn could_not_check(what: &str) -> String {
 const XPROTECT_PLIST: &str =
     "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
 
-fn macos_checks() -> Vec<ProtectionCheck> {
+fn macos_checks(progress: Option<&rustclean_core::Progress>) -> Vec<ProtectionCheck> {
+    use rustclean_core::StepState;
     let mut checks = Vec::new();
 
+    if let Some(p) = progress {
+        p.step("Gatekeeper", StepState::Running);
+    }
     let gatekeeper = run_ok("/usr/sbin/spctl", &["--status"]).map(|o| parse_spctl(&o));
     checks.push(match gatekeeper {
         Ok(ProtectionStatus::On) => check(
@@ -176,6 +185,20 @@ fn macos_checks() -> Vec<ProtectionCheck> {
             could_not_check("Gatekeeper"),
         ),
     });
+    if let Some(p) = progress {
+        p.step(
+            "Gatekeeper",
+            if checks
+                .last()
+                .is_some_and(|c| c.status == ProtectionStatus::On)
+            {
+                StepState::Done
+            } else {
+                StepState::Warn
+            },
+        );
+        p.step("SIP", StepState::Running);
+    }
 
     let sip = run_ok("/usr/bin/csrutil", &["status"]).map(|o| parse_csrutil(&o));
     checks.push(match sip {
@@ -195,6 +218,20 @@ fn macos_checks() -> Vec<ProtectionCheck> {
             could_not_check("System Integrity Protection"),
         ),
     });
+    if let Some(p) = progress {
+        p.step(
+            "SIP",
+            if checks
+                .last()
+                .is_some_and(|c| c.status == ProtectionStatus::On)
+            {
+                StepState::Done
+            } else {
+                StepState::Warn
+            },
+        );
+        p.step("XProtect", StepState::Running);
+    }
 
     checks.push(match xprotect_version(Path::new(XPROTECT_PLIST)) {
         Some(v) => check(
@@ -208,6 +245,20 @@ fn macos_checks() -> Vec<ProtectionCheck> {
             "Apple's built-in malware definitions could not be found or read.",
         ),
     });
+    if let Some(p) = progress {
+        p.step(
+            "XProtect",
+            if checks
+                .last()
+                .is_some_and(|c| c.status == ProtectionStatus::On)
+            {
+                StepState::Done
+            } else {
+                StepState::Warn
+            },
+        );
+        p.step("Firewall", StepState::Running);
+    }
 
     let firewall = run_ok(
         "/usr/libexec/ApplicationFirewall/socketfilterfw",
@@ -234,6 +285,19 @@ fn macos_checks() -> Vec<ProtectionCheck> {
     // macOS ships with the firewall off; that alone is not a problem.
     firewall_check.informational = true;
     checks.push(firewall_check);
+    if let Some(p) = progress {
+        p.step(
+            "Firewall",
+            if checks
+                .last()
+                .is_some_and(|c| c.status == ProtectionStatus::Unknown)
+            {
+                StepState::Warn
+            } else {
+                StepState::Done
+            },
+        );
+    }
     checks
 }
 
@@ -552,7 +616,7 @@ mod tests {
     #[test]
     fn report_counts_and_never_panics() {
         let r = scan_protection();
-        assert!(r.notes.iter().any(|n| n.contains("does not scan")));
+        assert!(r.notes.iter().any(|n| n.contains("on-demand file scan")));
         let total = r.count(On) + r.count(Off) + r.count(Unknown);
         assert_eq!(total, r.checks.len());
     }

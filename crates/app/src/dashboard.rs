@@ -1,13 +1,21 @@
-//! Dashboard page.
+//! Dashboard: the Smart Scan hero, four figures and recent activity. It only
+//! reports and links; nothing can be removed from here. A figure that is not
+//! known says so instead of showing zero, and there is no overall score.
 
-use egui::{Color32, CornerRadius, RichText, Ui};
-use rustclean_core::format_bytes;
+use egui::{RichText, Ui};
+use egui_phosphor::regular as icon;
 use sysinfo::Disks;
 
+use crate::activity;
 use crate::app::Loaded;
 use crate::navigation::Page;
-use crate::theme::{self, palette};
-use crate::widgets::{self, Tone};
+use crate::smart_scan::{self, ModuleState};
+use crate::theme::{self, brand, palette, size, space};
+use crate::widgets::{self, format_bytes};
+
+const NOT_SCANNED: &str = "Not scanned this session";
+const UNAVAILABLE: &str = "Unavailable";
+const ACTIVITY_LINES: usize = 6;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DiskInfo {
@@ -41,39 +49,6 @@ impl DiskInfo {
     }
 }
 
-/// Module colours for the disk bar (distinct in hue *and* lightness).
-const SEGMENTS: [(Page, &str, Color32); 4] = [
-    (Page::Docker, "Docker", Color32::from_rgb(0x1D, 0x4E, 0xD8)),
-    (
-        Page::BrowserCleaner,
-        "Chrome",
-        Color32::from_rgb(0xC2, 0x41, 0x0C),
-    ),
-    (
-        Page::DeveloperCleaner,
-        "Developer",
-        Color32::from_rgb(0x0E, 0x74, 0x90),
-    ),
-    (
-        Page::JunkCleaner,
-        "Junk",
-        Color32::from_rgb(0xCA, 0x8A, 0x04),
-    ),
-];
-
-fn module_value(state: &Loaded, page: Page) -> (Option<u64>, bool) {
-    match page {
-        Page::Docker => (state.docker.reclaimable(), state.docker.is_busy()),
-        Page::BrowserCleaner => (state.browser.reclaimable(), state.browser.is_busy()),
-        Page::DeveloperCleaner => (state.developer.reclaimable(), state.developer.is_busy()),
-        Page::JunkCleaner => (state.junk.reclaimable(), state.junk.is_busy()),
-        Page::AppCaches => (state.app_caches.reclaimable(), state.app_caches.is_busy()),
-        Page::LargeFiles => (state.large_files.reclaimable(), state.large_files.is_busy()),
-        Page::AppCleaner => (state.leftovers.reclaimable(), state.leftovers.is_busy()),
-        _ => (None, false),
-    }
-}
-
 /// Columns for a card grid at this width.
 pub fn grid_columns(width: f32) -> usize {
     if width >= 980.0 {
@@ -85,11 +60,149 @@ pub fn grid_columns(width: f32) -> usize {
     }
 }
 
-/// Returns a page to navigate to, if a card was clicked.
+/// Where the Smart Scan stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hero {
+    Idle,
+    /// Cleanup tools finished, out of those that can run.
+    Running {
+        done: usize,
+        of: usize,
+    },
+    Completed {
+        done: usize,
+        of: usize,
+    },
+}
+
+fn hero_state(state: &Loaded) -> Hero {
+    let modules = smart_scan::modules(state);
+    let usable = modules
+        .iter()
+        .filter(|m| m.state != ModuleState::Unavailable);
+    let of = usable.clone().count();
+    let done = usable.filter(|m| m.state == ModuleState::Done).count();
+    if smart_scan::is_scanning(state) {
+        Hero::Running { done, of }
+    } else if smart_scan::has_results(state, &modules) {
+        Hero::Completed { done, of }
+    } else {
+        Hero::Idle
+    }
+}
+
+/// One of the figures under the hero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Metric {
+    title: &'static str,
+    value: String,
+    detail: String,
+    page: Page,
+}
+
+/// The figures for the tools the user has not hidden.
+fn metrics(state: &Loaded) -> Vec<Metric> {
+    let mut out = Vec::new();
+    if state.prefs.visible(Page::StorageAnalyzer) {
+        let (value, detail) = match state.disk {
+            Some(d) => (
+                format_bytes(d.total.saturating_sub(d.available)),
+                format!(
+                    "of {} · {} free",
+                    format_bytes(d.total),
+                    format_bytes(d.available)
+                ),
+            ),
+            None => (UNAVAILABLE.into(), "The disk could not be read".into()),
+        };
+        out.push(Metric {
+            title: "Storage used",
+            value,
+            detail,
+            page: Page::StorageAnalyzer,
+        });
+    }
+
+    let modules = smart_scan::modules(state);
+    let e = smart_scan::estimate(&modules);
+    // Kept apart from the estimate: this is what really moved.
+    let moved: u64 = state.file_pages().iter().map(|p| p.moved_bytes).sum();
+    let moved = if moved > 0 {
+        format!("Actually moved this session: {}", format_bytes(moved))
+    } else {
+        "No files moved this session".into()
+    };
+    let (value, detail) = if e.counted == 0 {
+        (UNAVAILABLE.into(), "No cleanup tool to count".into())
+    } else if e.scanned == 0 {
+        (NOT_SCANNED.into(), moved)
+    } else {
+        let mut about = format!("Estimate · {} marked Safe", format_bytes(e.safe));
+        if e.scanned < e.counted {
+            about.push_str(&format!(" · {} of {} tools scanned", e.scanned, e.counted));
+        }
+        (format_bytes(e.bytes), format!("{about}\n{moved}"))
+    };
+    out.push(Metric {
+        title: "Potential cleanup",
+        value,
+        detail,
+        page: Page::SmartScan,
+    });
+
+    if state.prefs.visible(Page::Memory) {
+        use rustclean_monitor::Pressure;
+        let sample = state.monitor.as_ref().and_then(|m| m.latest());
+        let (value, detail) = match sample {
+            Some(s) => (
+                match s.pressure {
+                    Pressure::Normal => "Normal",
+                    Pressure::Warning => "Getting full",
+                    Pressure::Critical => "Under pressure",
+                    Pressure::Unknown => UNAVAILABLE,
+                }
+                .into(),
+                format!(
+                    "{} of {} used by apps",
+                    format_bytes(s.used_by_apps),
+                    format_bytes(s.total)
+                ),
+            ),
+            None => (UNAVAILABLE.into(), "No memory reading yet".into()),
+        };
+        out.push(Metric {
+            title: "Memory pressure",
+            value,
+            detail,
+            page: Page::Memory,
+        });
+    }
+
+    if state.prefs.visible(Page::Security) {
+        let (value, detail) = match state.security.counts() {
+            Some(c) => (
+                format!("{} to review", c.review),
+                format!(
+                    "{} notice{}",
+                    c.notices,
+                    if c.notices == 1 { "" } else { "s" }
+                ),
+            ),
+            None => (NOT_SCANNED.into(), "Startup items and processes".into()),
+        };
+        out.push(Metric {
+            title: "Security signals",
+            value,
+            detail,
+            page: Page::Security,
+        });
+    }
+    out
+}
+
+/// Returns a page to navigate to, if a link was clicked.
 pub fn ui(ui: &mut Ui, state: &mut Loaded) -> Option<Page> {
-    let p = palette(ui);
-    let mut go = None;
-    let busy = state.any_busy();
+    state.recent.refresh_if_stale(ui.ctx());
     let last = state
         .file_pages()
         .iter()
@@ -101,381 +214,284 @@ pub fn ui(ui: &mut Ui, state: &mut Loaded) -> Option<Page> {
             "Last scan {} · nothing is removed without your confirmation",
             widgets::time_ago(t)
         ),
-        None => {
-            "Run Smart Scan to see what can be cleaned. Scanning never removes anything.".into()
-        }
+        None => "Nothing is removed without your confirmation.".into(),
     };
-    let mut start = false;
-    widgets::header_with_action(ui, Some("Overview"), "Dashboard", Some(&subtitle), |ui| {
-        if busy {
-            ui.spinner();
-            ui.label(RichText::new("Scanning…").color(p.muted));
-        } else if ui
-            .add(theme::primary_button(
-                ui,
-                &format!("{}  Smart Scan", egui_phosphor::regular::SPARKLE),
-            ))
-            .clicked()
-        {
-            start = true;
-        }
-    });
-    if start {
-        state.quick_scan(ui.ctx());
-    }
+    widgets::page_header(ui, Some("Overview"), "Dashboard", Some(&subtitle));
 
+    let mut go = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            hero(ui, state, &mut go);
-            ui.add_space(14.0);
+            go = hero(ui, state);
+            ui.add_space(space::M);
 
-            // Module cards.
-            let cards: [(Page, &str, String); 4] = [
-                (Page::Docker, "Docker", docker_line(state)),
-                (
-                    Page::BrowserCleaner,
-                    "Chrome",
-                    "Caches only; bookmarks, passwords and history are always protected".into(),
-                ),
-                (
-                    Page::DeveloperCleaner,
-                    "Developer caches",
-                    "npm, Cargo, Go, Gradle, Maven, Homebrew and more".into(),
-                ),
-                (
-                    Page::JunkCleaner,
-                    "Junk",
-                    "App and updater caches, logs, crash reports, installers".into(),
-                ),
-            ];
-            let cols = grid_columns(ui.available_width());
+            let metrics = metrics(state);
+            let columns = grid_columns(ui.available_width()).min(metrics.len());
             widgets::card_grid_aligned(
                 ui,
-                "module_cards",
-                cards.len(),
-                cols,
-                12.0,
+                "metric_cards",
+                metrics.len(),
+                columns,
+                space::M,
                 |ui, i, pad| {
-                    let (page, title, line) = &cards[i];
-                    let (v, b) = module_value(state, *page);
-                    let resp = module_card(ui, page.icon(), title, v, b, line, pad);
-                    if resp.clicked() {
-                        go = Some(*page);
+                    let (clicked, response) = metric_card(ui, &metrics[i], pad);
+                    if clicked {
+                        go = Some(metrics[i].page);
                     }
-                    resp
+                    response
                 },
             );
-
-            let cols2 = if ui.available_width() >= 760.0 { 2 } else { 1 };
-            let mut sec_click = false;
-            widgets::card_grid_aligned(ui, "summary_cards", 2, cols2, 12.0, |ui, i, pad| {
-                if i == 0 {
-                    let (clicked, resp) = security_card(ui, state, pad);
-                    sec_click |= clicked;
-                    resp
-                } else {
-                    activity_card(ui, state, pad)
-                }
-            });
-            if sec_click {
-                go = Some(Page::SecurityCenter);
-            }
+            go = go.or(recent(ui, state));
         });
     go
 }
 
-fn docker_line(state: &Loaded) -> String {
-    match state.docker.summary() {
-        Some((n, safe, _)) => format!("{n} items · {} safe to remove", format_bytes(safe)),
-        None if state.docker.has_engine() => "Images, stopped containers and build cache".into(),
-        None => "No Docker engine found".into(),
-    }
-}
-
-fn hero(ui: &mut Ui, state: &Loaded, go: &mut Option<Page>) {
+fn hero(ui: &mut Ui, state: &mut Loaded) -> Option<Page> {
     let p = palette(ui);
-    let mut total = 0;
-    let mut any = false;
-    let mut safe = 0;
-    for pg in [&state.junk, &state.browser, &state.developer] {
-        if let Some((_, s, r)) = pg.summary() {
-            total += r;
-            safe += s;
-            any = true;
-        }
-    }
-    if let Some((_, s, r)) = state.docker.summary() {
-        total += r;
-        safe += s;
-        any = true;
-    }
+    let stage = hero_state(state);
+    let busy = state.any_busy();
+    let mut go = None;
+    let mut start = false;
     theme::card(ui)
-        .inner_margin(egui::Margin::same(22))
+        .stroke(egui::Stroke::new(1.5, p.accent))
+        .inner_margin(egui::Margin::same(space::XL as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let narrow = ui.available_width() < 560.0;
-            let text = |ui: &mut Ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Space you can reclaim").color(p.muted));
-                    ui.label(
-                        RichText::new(if any {
-                            format_bytes(total)
-                        } else {
-                            "—".into()
-                        })
-                        .size(if narrow { 34.0 } else { 44.0 })
-                        .strong()
-                        .color(p.text),
-                    );
-                    if any {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{} marked Safe", format_bytes(safe)))
-                                    .strong()
-                                    .color(p.safe.0),
-                            );
-                            ui.label(RichText::new("· the rest needs your review").color(p.muted));
-                        });
-                    }
-                });
-            };
-            if narrow {
-                text(ui);
-            } else {
-                ui.horizontal(|ui| {
-                    text(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if any && ui.button("Review everything").clicked() {
-                            *go = Some(Page::SmartScan);
-                        }
-                    });
-                });
-            }
-            ui.add_space(14.0);
-            if let Some(d) = state.disk {
-                disk_bar(ui, state, d);
-            }
-        });
-}
-
-fn disk_bar(ui: &mut Ui, state: &Loaded, d: DiskInfo) {
-    let p = palette(ui);
-    let total = d.total.max(1) as f32;
-    let used = d.total.saturating_sub(d.available);
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 14.0), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(7), p.border);
-    let mut x = rect.left();
-    let mut module_sum = 0u64;
-    let mut segs: Vec<(Color32, f32)> = Vec::new();
-    for (page, _, color) in SEGMENTS {
-        if let (Some(v), _) = module_value(state, page) {
-            module_sum += v;
-            segs.push((color, v as f32 / total * w));
-        }
-    }
-    segs.push((
-        other_used_color(p),
-        used.saturating_sub(module_sum) as f32 / total * w,
-    ));
-    // Tiny modules still get a visible sliver.
-    let widths: Vec<f32> = segs
-        .iter()
-        .enumerate()
-        .map(|(i, (_, w))| w.max(if i < segs.len() - 1 { 3.0 } else { 0.0 }))
-        .collect();
-    let used_w = widths.iter().sum::<f32>().min(rect.width());
-    // The whole used span in the first colour with a rounded left end (and
-    // right end when the disk is full); later segments are drawn square on
-    // top. The first segment keeps the rounded cap however thin it is.
-    let full = used_w >= rect.width() - 0.5;
-    let cap = CornerRadius {
-        nw: 7,
-        sw: 7,
-        ne: if full { 7 } else { 0 },
-        se: if full { 7 } else { 0 },
-    };
-    if let Some((first, _)) = segs.first() {
-        let span = egui::Rect::from_min_size(rect.min, egui::vec2(used_w, rect.height()));
-        painter.rect_filled(span, cap, *first);
-    }
-    for (i, ((color, _), width)) in segs.iter().zip(&widths).enumerate() {
-        if i > 0 {
-            let r = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top()),
-                egui::vec2(*width, rect.height()),
-            )
-            .intersect(rect);
-            let corners = if full && x + width >= rect.right() - 0.5 {
-                CornerRadius {
-                    ne: 7,
-                    se: 7,
-                    ..CornerRadius::ZERO
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(icon::SPARKLE)
+                        .size(size::TITLE)
+                        .color(brand::ACCENT),
+                );
+                ui.label(
+                    RichText::new(match stage {
+                        Hero::Idle => "Smart Scan",
+                        Hero::Running { .. } => "Smart Scan is running",
+                        Hero::Completed { .. } => "Smart Scan results",
+                    })
+                    .size(size::TITLE)
+                    .strong(),
+                );
+            });
+            let text = match stage {
+                Hero::Idle => {
+                    "One read-only pass over your selected tools. It never removes anything."
+                        .to_string()
                 }
-            } else {
-                CornerRadius::ZERO
+                Hero::Running { done, of } => {
+                    format!("{done} of {of} cleanup tools have finished. Nothing is changed.")
+                }
+                Hero::Completed { done, of } => {
+                    format!("{done} of {of} cleanup tools have results from this session.")
+                }
             };
-            painter.rect_filled(r, corners, *color);
-        }
-        x += width;
+            ui.add(egui::Label::new(RichText::new(text).color(p.text2)).wrap());
+            ui.add_space(space::S);
+            ui.horizontal_wrapped(|ui| match stage {
+                Hero::Idle => {
+                    start = ui
+                        .add_enabled(!busy, theme::primary_button(ui, "Run Smart Scan"))
+                        .clicked();
+                }
+                Hero::Running { .. } => {
+                    ui.spinner();
+                    if ui.add(theme::primary_button(ui, "View progress")).clicked() {
+                        go = Some(Page::SmartScan);
+                    }
+                }
+                Hero::Completed { .. } => {
+                    if ui.add(theme::primary_button(ui, "View results")).clicked() {
+                        go = Some(Page::SmartScan);
+                    }
+                    start = ui
+                        .add_enabled(!busy, egui::Button::new("Scan again"))
+                        .clicked();
+                }
+            });
+        });
+    if start {
+        state.quick_scan(ui.ctx());
     }
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        for (page, name, color) in SEGMENTS {
-            if let (Some(v), _) = module_value(state, page) {
-                legend(ui, color, &format!("{name} {}", format_bytes(v)));
-            }
-        }
-        legend(
-            ui,
-            other_used_color(p),
-            &format!(
-                "Other used {}",
-                format_bytes(used.saturating_sub(module_sum))
-            ),
-        );
-        legend(ui, p.border, &format!("Free {}", format_bytes(d.available)));
-    });
+    go
 }
 
-/// "Other used" grey. Opaque, so it looks the same whatever is drawn
-/// beneath it (the bar paints the used span first).
-fn other_used_color(p: &crate::theme::Palette) -> Color32 {
-    p.border.lerp_to_gamma(p.muted, 0.6)
-}
-
-fn legend(ui: &mut Ui, color: Color32, text: &str) {
+/// Returns (link clicked, card response).
+fn metric_card(ui: &mut Ui, m: &Metric, pad: f32) -> (bool, egui::Response) {
     let p = palette(ui);
-    // One label per item so the wrapping layout can move it as a unit.
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        "■\u{a0}",
-        0.0,
-        egui::TextFormat::simple(egui::FontId::proportional(14.0), color),
-    );
-    let joined = text.replace(' ', "\u{a0}");
-    job.append(
-        &joined,
-        0.0,
-        egui::TextFormat::simple(egui::FontId::proportional(14.0), p.text2),
-    );
-    job.append("   ", 0.0, egui::TextFormat::default());
-    ui.label(job);
-}
-
-fn module_card(
-    ui: &mut Ui,
-    icon: &str,
-    title: &str,
-    value: Option<u64>,
-    busy: bool,
-    line: &str,
-    pad: f32,
-) -> egui::Response {
-    let p = palette(ui);
-    theme::card(ui)
+    let mut clicked = false;
+    let known = m.value != NOT_SCANNED && m.value != UNAVAILABLE;
+    let response = theme::card(ui)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon).size(18.0).color(p.accent));
-                ui.label(RichText::new(title).strong().color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if busy {
-                        ui.spinner();
-                    }
-                });
+                ui.label(RichText::new(m.page.icon()).size(18.0).color(p.accent));
+                ui.add(egui::Label::new(RichText::new(m.title).strong()).truncate());
             });
-            ui.label(
-                RichText::new(match value {
-                    Some(v) => format_bytes(v),
-                    None => "Not scanned".into(),
-                })
-                .size(26.0)
-                .strong()
-                .color(if value.is_some() { p.text } else { p.muted }),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&m.value)
+                        .size(if known { 24.0 } else { size::HEADING })
+                        .strong()
+                        .color(if known { p.text } else { p.muted }),
+                )
+                .wrap(),
             );
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.add(egui::Label::new(RichText::new(line).small().color(p.muted)).wrap());
-            });
+            ui.add(egui::Label::new(RichText::new(&m.detail).small().color(p.muted)).wrap());
             // Extra height goes above the link, so links line up in a row.
             ui.add_space(pad);
-            ui.label(RichText::new("Review →").strong().color(p.accent));
+            clicked = ui.link(format!("Open {} →", m.page.title())).clicked();
         })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .response;
+    (clicked, response)
 }
 
-/// Returns (open clicked, card response).
-fn security_card(ui: &mut Ui, state: &Loaded, pad: f32) -> (bool, egui::Response) {
+fn recent(ui: &mut Ui, state: &Loaded) -> Option<Page> {
     let p = palette(ui);
-    let mut open = false;
-    let resp = theme::card(ui).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(egui_phosphor::regular::SHIELD_CHECK).size(18.0).color(p.accent));
-            ui.label(RichText::new("Security Center").strong().size(15.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                open = ui.button("Open →").clicked();
-            });
-        });
-        match state.security.summary() {
-            Some((items, warn, notice)) => {
-                row(ui, "Background items checked", &items.to_string());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Signals").color(p.text2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        widgets::pill(ui, format!("{notice} notices"), Tone::Info);
-                        widgets::pill(ui, format!("{warn} to review"), if warn > 0 { Tone::Review } else { Tone::Safe });
-                    });
-                });
-            }
-            None => {
-                ui.label(RichText::new("Checks what starts automatically on your computer. Run Smart Scan to include it.").color(p.muted));
-            }
-        }
-        let (files, bytes) = state.quarantine.total();
-        row(ui, "In quarantine", &if files > 0 { format!("{files} files · {}", format_bytes(bytes)) } else { "Empty".into() });
-        ui.add_space(pad);
-    });
-    (open, resp.response)
-}
-
-fn activity_card(ui: &mut Ui, state: &Loaded, pad: f32) -> egui::Response {
-    let p = palette(ui);
+    let events = if state.prefs.visible(Page::Security) {
+        state.security.events()
+    } else {
+        &[]
+    };
+    let records = state.recent.records();
+    let entries = activity::merge(records, events, &state.activity, ACTIVITY_LINES);
+    let mut go = None;
     theme::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(egui_phosphor::regular::CLOCK).size(18.0).color(p.accent));
-            ui.label(RichText::new("Activity").strong().size(15.0));
-        });
-        if state.activity.is_empty() {
-            ui.label(RichText::new("Scans and cleanups from this session appear here. Every cleanup is also written to the operation log.").color(p.muted));
+        widgets::section_header(ui, "Recent activity", None);
+        if let Some(e) = records.and_then(|r| r.error.as_deref()) {
+            widgets::error(ui, widgets::display_text(e));
         }
-        for (at, text) in state.activity.iter().rev().take(5) {
-            // Top-aligned: the bullet sits on the first line of the entry.
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").color(p.muted));
-                ui.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
-                    ui.label(RichText::new(widgets::time_ago(*at)).small().color(p.muted));
-                });
+        if records.is_none() {
+            widgets::loading_state(ui, "Reading the history…");
+        } else if entries.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("No activity yet. Scans and cleanups appear here.")
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+        for entry in &entries {
+            ui.add(egui::Label::new(&entry.text).wrap());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(widgets::time_ago(entry.at))
+                        .small()
+                        .color(p.muted),
+                );
+                let link = RichText::new(format!("{} →", entry.page.title())).small();
+                if ui.link(link).clicked() {
+                    go = Some(entry.page);
+                }
             });
         }
-        ui.add_space(pad);
-    })
-    .response
+    });
+    go
 }
 
-fn row(ui: &mut Ui, k: &str, v: &str) {
-    let p = palette(ui);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(k).color(p.text2));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(v).strong());
-        });
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smart_scan::tests::{app, assert_no_cleanup_button, loaded, report, settle};
+    use egui_kittest::kittest::Queryable;
+
+    fn metric(list: &[Metric], title: &str) -> Metric {
+        list.iter()
+            .find(|m| m.title == title)
+            .unwrap_or_else(|| panic!("no {title}"))
+            .clone()
+    }
+
+    #[test]
+    fn nothing_scanned_is_not_shown_as_zero() {
+        let (_tmp, mut h) = app(&[], (1280.0, 860.0));
+        let s = loaded(&mut h);
+        assert_eq!(hero_state(s), Hero::Idle);
+        let m = metrics(s);
+        assert_eq!(m.len(), 4);
+        assert_eq!(metric(&m, "Potential cleanup").value, NOT_SCANNED);
+        assert_eq!(metric(&m, "Security signals").value, NOT_SCANNED);
+        s.disk = None;
+        s.monitor = None;
+        let m = metrics(s);
+        assert_eq!(metric(&m, "Storage used").value, UNAVAILABLE);
+        assert_eq!(metric(&m, "Memory pressure").value, UNAVAILABLE);
+        h.get_by_label("Run Smart Scan");
+        h.get_by_label("Recent activity");
+        assert_no_cleanup_button(&h);
+    }
+
+    #[test]
+    fn partial_results_say_how_many_tools_were_scanned() {
+        let (_tmp, mut h) = app(&["docker"], (1280.0, 860.0));
+        let s = loaded(&mut h);
+        s.developer.set_report_for_test(report(100));
+        let m = metric(&metrics(s), "Potential cleanup");
+        assert_eq!(m.value, format_bytes(110));
+        assert!(m.detail.starts_with("Estimate"), "{}", m.detail);
+        assert!(m.detail.contains("tools scanned"), "{}", m.detail);
+        assert!(m.detail.contains("No files moved this session"));
+        s.developer.moved_bytes = 5_000;
+        let m = metric(&metrics(s), "Potential cleanup");
+        assert_eq!(m.value, format_bytes(110), "moved bytes are not added");
+        assert!(m.detail.contains("Actually moved this session: 5.0 KB"));
+        assert!(matches!(hero_state(s), Hero::Completed { done: 1, .. }));
+        settle(&mut h);
+        h.get_by_label("View results");
+        assert_no_cleanup_button(&h);
+    }
+
+    #[test]
+    fn all_tools_done() {
+        let (_tmp, mut h) = app(&["docker"], (1280.0, 860.0));
+        let s = loaded(&mut h);
+        for tool in [
+            &mut s.junk,
+            &mut s.app_caches,
+            &mut s.browser,
+            &mut s.developer,
+            &mut s.large_files,
+            &mut s.duplicates,
+            &mut s.leftovers,
+        ] {
+            tool.set_report_for_test(report(100));
+        }
+        assert_eq!(hero_state(s), Hero::Completed { done: 7, of: 7 });
+        let m = metric(&metrics(s), "Potential cleanup");
+        // Junk, browser and developer only.
+        assert_eq!(m.value, format_bytes(330));
+        assert!(!m.detail.contains("tools scanned"));
+    }
+
+    #[test]
+    fn a_running_scan_is_shown_as_running() {
+        let (_tmp, mut h) = app(&["docker"], (1280.0, 860.0));
+        let release = loaded(&mut h).junk.hold_scan_for_test();
+        assert!(matches!(
+            hero_state(loaded(&mut h)),
+            Hero::Running { done: 0, .. }
+        ));
+        settle(&mut h);
+        h.get_by_label("View progress");
+        drop(release);
+    }
+
+    #[test]
+    fn hidden_tools_have_no_card() {
+        let (_tmp, mut h) = app(&["memory", "storage", "security"], (1280.0, 860.0));
+        let titles: Vec<_> = metrics(loaded(&mut h)).iter().map(|m| m.title).collect();
+        assert_eq!(titles, ["Potential cleanup"]);
+        let (_tmp, mut h) = app(&["junk", "browser", "developer", "docker"], (1280.0, 860.0));
+        let m = metric(&metrics(loaded(&mut h)), "Potential cleanup");
+        assert_eq!(m.value, UNAVAILABLE);
+    }
+
+    #[test]
+    fn links_open_their_pages() {
+        let (_tmp, mut h) = app(&[], (1280.0, 860.0));
+        h.get_by_label("Open Security Center →").click();
+        settle(&mut h);
+        assert!(h.state().page == Page::Security);
+    }
 }

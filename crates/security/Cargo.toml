@@ -8,8 +8,18 @@ publish.workspace = true
 
 [dependencies]
 rustclean-safety.workspace = true
+rustclean-core.workspace = true
 plist.workspace = true
 tracing.workspace = true
+walkdir.workspace = true
+libc.workspace = true
+sysinfo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tempfile.workspace = true

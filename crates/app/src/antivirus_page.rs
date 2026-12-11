@@ -1,25 +1,26 @@
-//! Antivirus: read-only status of the protection the system already has
-//! (Gatekeeper, XProtect, Microsoft Defender or another registered
-//! antivirus, ClamAV). RustClean does not scan files for viruses and never
-//! changes protection settings itself: "Open settings" hands over to the
-//! system's own settings screen, where the system asks for permission.
+//! The Security page's "System protection" tab: what the operating system
+//! says about its own protections, and the user's settings for it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use egui::{Color32, RichText, Ui};
-use rustclean_security::{ProtectionCheck, ProtectionReport, ProtectionStatus, scan_protection};
+use egui::{RichText, Ui};
+use rustclean_security::{
+    ProtectionCheck, ProtectionReport, ProtectionStatus, scan_protection_with_progress,
+};
 
+use crate::components::{loading_state, section_header};
 use crate::jobs::{Job, Poll};
 use crate::theme::{self, palette};
 use crate::widgets::{self, Tone};
 
-/// The user's choices for this page, saved in RustClean's own data folder.
+/// The user's choices for the Security page, saved in RustClean's own data
+/// folder (the file name predates the page's current name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AntivirusSettings {
     /// Run the (read-only) check when RustClean starts.
     pub check_on_start: bool,
-    /// Show "n off" next to Antivirus in the sidebar.
+    /// Show the count next to Security in the sidebar.
     pub sidebar_badge: bool,
     /// Count informational items (e.g. the macOS firewall) as problems.
     pub strict: bool,
@@ -84,13 +85,13 @@ impl AntivirusSettings {
     }
 }
 
-pub struct AntivirusPage {
+pub struct ProtectionView {
     home: PathBuf,
     settings: AntivirusSettings,
     started: bool,
     job: Option<Job<ProtectionReport>>,
     report: Option<ProtectionReport>,
-    pub last_check: Option<SystemTime>,
+    last_check: Option<SystemTime>,
     error: Option<String>,
 }
 
@@ -117,7 +118,7 @@ fn is_problem(c: &ProtectionCheck, strict: bool) -> bool {
     c.status == ProtectionStatus::Off && (strict || !c.informational)
 }
 
-/// One-line summary for the banner at the top of the page.
+/// One-line summary for the banner at the top of the tab.
 fn summary(r: &ProtectionReport, strict: bool) -> (String, Tone) {
     let problems = r.checks.iter().filter(|c| is_problem(c, strict)).count();
     let unknown = r.count(ProtectionStatus::Unknown);
@@ -146,7 +147,7 @@ fn summary(r: &ProtectionReport, strict: bool) -> (String, Tone) {
         )
     } else {
         (
-            "Your system's protection is on. Nothing needs your attention.".into(),
+            "Your system reports that every check is on.".into(),
             Tone::Safe,
         )
     }
@@ -233,7 +234,7 @@ fn open_settings(target: &str) {
     }
 }
 
-impl AntivirusPage {
+impl ProtectionView {
     pub fn new(home: PathBuf) -> Self {
         let settings = AntivirusSettings::load(&home);
         Self {
@@ -251,18 +252,27 @@ impl AntivirusPage {
         self.job.is_some()
     }
 
-    /// Sidebar text: problems found, if the user wants the badge.
-    pub fn badge(&self) -> Option<String> {
-        if !self.settings.sidebar_badge {
-            return None;
-        }
-        let r = self.report.as_ref()?;
-        let n = r
-            .checks
-            .iter()
-            .filter(|c| is_problem(c, self.settings.strict))
-            .count();
-        (n > 0).then(|| format!("{n} off"))
+    pub fn report(&self) -> Option<&ProtectionReport> {
+        self.report.as_ref()
+    }
+
+    pub fn last_check(&self) -> Option<SystemTime> {
+        self.last_check
+    }
+
+    /// Protections that are off and count under the user's settings; `None`
+    /// before the first check.
+    pub fn problems(&self) -> Option<usize> {
+        self.report.as_ref().map(|r| {
+            r.checks
+                .iter()
+                .filter(|c| is_problem(c, self.settings.strict))
+                .count()
+        })
+    }
+
+    pub fn sidebar_badge(&self) -> bool {
+        self.settings.sidebar_badge
     }
 
     /// Called every frame: runs the start-up check once if enabled.
@@ -279,7 +289,9 @@ impl AntivirusPage {
         if self.job.is_some() {
             return;
         }
-        match Job::spawn("protection-check", ctx.clone(), |_| scan_protection()) {
+        match Job::spawn("protection-check", ctx.clone(), |progress| {
+            scan_protection_with_progress(Some(progress))
+        }) {
             Ok(j) => {
                 self.job = Some(j);
                 self.error = None;
@@ -305,9 +317,25 @@ impl AntivirusPage {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_report_for_test(&mut self, report: Option<ProtectionReport>) {
+        self.last_check = report.as_ref().map(|_| SystemTime::now());
+        self.report = report;
+    }
+
+    #[cfg(test)]
+    pub fn reset_settings_for_test(&mut self) {
+        self.settings = AntivirusSettings::default();
+    }
+
+    #[cfg(test)]
+    pub fn hide_sidebar_badge_for_test(&mut self) {
+        self.settings.sidebar_badge = false;
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        // The check is quick and read-only: run it the first time the page
+        // The check is quick and read-only: run it the first time the tab
         // is opened.
         if self.report.is_none() && self.job.is_none() && self.error.is_none() {
             self.start_check(&ctx);
@@ -325,32 +353,37 @@ impl AntivirusPage {
             ),
             None => "Read-only: shows the protection your system already has.".into(),
         };
-        widgets::header_with_action(ui, Some("Security"), "Antivirus", Some(&subtitle), |ui| {
-            if busy {
-                ui.spinner();
-                ui.label(RichText::new("Checking…").color(p.muted));
-            } else if ui
-                .add(theme::primary_button(
-                    ui,
-                    &format!("{}  Check again", egui_phosphor::regular::ARROW_CLOCKWISE),
-                ))
-                .clicked()
-            {
-                start = true;
-            }
-        });
-        if start {
-            self.start_check(&ctx);
-        }
-        if let Some(e) = &self.error {
-            widgets::error(ui, e);
-        }
-
         let before = self.settings;
         egui::ScrollArea::vertical()
             .id_salt("antivirus_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if busy {
+                        loading_state(ui, "Checking…");
+                    } else if ui
+                        .add(theme::primary_button(
+                            ui,
+                            &format!("{}  Check again", egui_phosphor::regular::ARROW_CLOCKWISE),
+                        ))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    ui.label(RichText::new(&subtitle).small().color(p.muted));
+                });
+                ui.add_space(8.0);
+                if let Some(job) = &self.job {
+                    let steps = job.progress.steps();
+                    if steps.is_empty() {
+                        crate::motion::skeleton(ui, 3);
+                    } else {
+                        crate::motion::checklist(ui, &steps);
+                    }
+                }
+                if let Some(e) = &self.error {
+                    widgets::error(ui, e);
+                }
                 if let Some(report) = &self.report {
                     self.overview_ui(ui, report);
                     ui.add_space(4.0);
@@ -364,21 +397,20 @@ impl AntivirusPage {
                     }
                 }
             });
+        if start {
+            self.start_check(&ctx);
+        }
         if self.settings != before {
             self.settings.save(&self.home);
         }
     }
 
-    /// Ring diagram + summary tiles.
+    /// Summary banner + tiles.
     fn overview_ui(&self, ui: &mut Ui, report: &ProtectionReport) {
         let strict = self.settings.strict;
         let total = report.checks.len();
         let on = report.count(ProtectionStatus::On);
-        let problems = report
-            .checks
-            .iter()
-            .filter(|c| is_problem(c, strict))
-            .count();
+        let problems = self.problems().unwrap_or(0);
         let unknown = report.count(ProtectionStatus::Unknown);
         let info_off = report.count(ProtectionStatus::Off) - problems;
         let (text, tone) = summary(report, strict);
@@ -410,23 +442,11 @@ impl AntivirusPage {
                 rustclean_safety::platform::CURRENT.name(),
             ),
         ];
-        let draw_tiles = |ui: &mut Ui| {
-            let cols = if ui.available_width() >= 640.0 { 4 } else { 2 };
-            widgets::card_grid(ui, tiles.len(), cols, 10.0, |ui, i| {
-                let (t, v, d) = &tiles[i];
-                widgets::stat_card(ui, t, v, Some(d));
-            });
-        };
-        if ui.available_width() >= 760.0 {
-            ui.horizontal_top(|ui| {
-                protection_ring(ui, on, problems, total);
-                ui.vertical(draw_tiles);
-            });
-        } else {
-            ui.vertical_centered(|ui| protection_ring(ui, on, problems, total));
-            ui.add_space(8.0);
-            draw_tiles(ui);
-        }
+        let cols = if ui.available_width() >= 640.0 { 4 } else { 2 };
+        widgets::card_grid(ui, tiles.len(), cols, 10.0, |ui, i| {
+            let (t, v, d) = &tiles[i];
+            widgets::stat_card(ui, t, v, Some(d));
+        });
     }
 
     /// The problems only, each with what to do about it.
@@ -477,7 +497,7 @@ impl AntivirusPage {
     fn checks_ui(&self, ui: &mut Ui, report: &ProtectionReport) {
         let p = palette(ui);
         let strict = self.settings.strict;
-        ui.label(RichText::new("PROTECTIONS").small().strong().color(p.muted));
+        section_header(ui, "Protections", None);
         let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
         widgets::card_grid_aligned(
             ui,
@@ -578,7 +598,7 @@ impl AntivirusPage {
             .on_hover_text("Read-only; takes a few seconds in the background");
             ui.checkbox(
                 &mut self.settings.sidebar_badge,
-                "Show a warning in the sidebar when a protection is off",
+                "Show a count in the sidebar when there are things to look at",
             );
             ui.checkbox(
                 &mut self.settings.strict,
@@ -597,53 +617,6 @@ impl AntivirusPage {
         });
         ui.add_space(8.0);
     }
-}
-
-/// Ring diagram: the share of protections that are on, coloured by whether
-/// anything needs attention.
-fn protection_ring(ui: &mut Ui, on: usize, problems: usize, total: usize) {
-    let p = palette(ui);
-    let size = 120.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter_at(rect.expand(2.0));
-    let c = rect.center();
-    let r = size / 2.0 - 9.0;
-    painter.circle_stroke(c, r, egui::Stroke::new(12.0, p.border));
-    let frac = if total > 0 {
-        on as f32 / total as f32
-    } else {
-        0.0
-    };
-    let color: Color32 = if problems > 0 { p.review.0 } else { p.safe.0 };
-    if frac > 0.0 {
-        let steps = 64;
-        let start = -std::f32::consts::FRAC_PI_2;
-        let pts: Vec<egui::Pos2> = (0..=steps)
-            .map(|i| {
-                let a = start + std::f32::consts::TAU * frac * i as f32 / steps as f32;
-                c + egui::vec2(a.cos(), a.sin()) * r
-            })
-            .collect();
-        painter.add(egui::Shape::line(pts, egui::Stroke::new(12.0, color)));
-    }
-    painter.text(
-        c - egui::vec2(0.0, 9.0),
-        egui::Align2::CENTER_CENTER,
-        format!("{on}/{total}"),
-        egui::FontId::proportional(24.0),
-        p.text,
-    );
-    painter.text(
-        c + egui::vec2(0.0, 15.0),
-        egui::Align2::CENTER_CENTER,
-        if problems > 0 {
-            "check below"
-        } else {
-            "protected"
-        },
-        egui::FontId::proportional(11.5),
-        p.muted,
-    );
 }
 
 #[cfg(test)]
@@ -690,13 +663,13 @@ mod tests {
         assert!(matches!(summary(&r, true).1, Tone::Review));
 
         let tmp = tempfile::tempdir().unwrap();
-        let mut page = AntivirusPage::new(tmp.path().to_path_buf());
-        page.report = Some(r);
-        assert_eq!(page.badge(), None);
-        page.settings.strict = true;
-        assert_eq!(page.badge().as_deref(), Some("1 off"));
-        page.settings.sidebar_badge = false;
-        assert_eq!(page.badge(), None);
+        let mut view = ProtectionView::new(tmp.path().to_path_buf());
+        view.reset_settings_for_test();
+        assert_eq!(view.problems(), None);
+        view.report = Some(r);
+        assert_eq!(view.problems(), Some(0));
+        view.settings.strict = true;
+        assert_eq!(view.problems(), Some(1));
     }
 
     #[test]

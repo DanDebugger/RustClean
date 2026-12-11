@@ -1,4 +1,4 @@
-//! Application shell: sidebar + pages.
+//! Application state and page routing. Navigation chrome is in `shell`.
 
 use std::path::PathBuf;
 
@@ -10,15 +10,19 @@ use rustclean_junk::{AppCachesModule, DeveloperModule, JunkModule};
 use rustclean_safety::{ProtectionRules, app_data_dir, app_log_dir, home_dir};
 use rustclean_storage::LargeFilesModule;
 
-use crate::antivirus_page::AntivirusPage;
+use crate::activity::RecentActivity;
 use crate::dashboard::{self, DiskInfo};
 use crate::docker_page::DockerPage;
-use crate::navigation::{self, Page};
+use crate::history_page::HistoryPage;
+use crate::memory_page::MemoryPage;
+use crate::navigation::Page;
+use crate::prefs::{self, Preferences};
+use crate::quarantine_page::QuarantinePage;
 use crate::scan_page::ScanPage;
-use crate::security_page::SecurityPage;
-use crate::tool_pages::{QuarantinePage, StoragePage};
-use crate::{smart_scan, theme, widgets};
-use rustclean_core::format_bytes;
+use crate::security::SecurityPage;
+use crate::storage_page::StoragePage;
+use crate::widgets::format_bytes;
+use crate::{settings_page, shell, smart_scan, theme, widgets};
 
 pub struct RustCleanApp {
     pub(crate) page: Page,
@@ -30,8 +34,8 @@ pub struct RustCleanApp {
 const DISK_REFRESH: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub struct Loaded {
-    home: PathBuf,
-    rules: ProtectionRules,
+    pub(crate) home: PathBuf,
+    pub(crate) rules: ProtectionRules,
     pub disk: Option<DiskInfo>,
     disk_read_at: std::time::Instant,
     pub junk: ScanPage,
@@ -40,19 +44,64 @@ pub struct Loaded {
     pub developer: ScanPage,
     pub docker: DockerPage,
     pub security: SecurityPage,
-    pub antivirus: AntivirusPage,
     pub large_files: ScanPage,
     pub duplicates: ScanPage,
     pub leftovers: ScanPage,
     pub storage: StoragePage,
+    pub prefs: Preferences,
+    pub monitor: Option<rustclean_monitor::Monitor>,
+    pub memory: MemoryPage,
+    pub onboarding_step: u8,
+    pub show_new_banner: bool,
+    pub system_reduce_motion: bool,
     pub quarantine: QuarantinePage,
+    pub history: HistoryPage,
     /// Session activity feed (time, text).
     pub activity: Vec<(std::time::SystemTime, String)>,
+    /// Saved activity for the Dashboard.
+    pub recent: RecentActivity,
+}
+
+/// An earlier RustClean user has an operations log or quarantine data. The
+/// data folder alone does not count: preferences (theme) can create it.
+fn has_cleanup_history(home: &std::path::Path) -> bool {
+    app_log_dir(home).join("operations.jsonl").exists()
+        || rustclean_safety::quarantine_root(&app_data_dir(home)).exists()
 }
 
 impl Loaded {
-    fn new(home: PathBuf) -> Self {
+    /// Fixed disk figures, so screenshots do not show this machine's.
+    #[cfg(test)]
+    pub(crate) fn pin_disk_for_test(&mut self, disk: DiskInfo) {
+        self.disk = Some(disk);
+        self.disk_read_at = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+    }
+
+    fn new(home: PathBuf, ctx: &egui::Context) -> Self {
         let rules = ProtectionRules::for_home(&home);
+        let mut prefs = prefs::load(&home);
+        let data_dir = rustclean_safety::app_data_dir(&home);
+        let existing_user = !data_dir.join("preferences").exists() && has_cleanup_history(&home);
+        if existing_user {
+            prefs = Preferences::everything();
+        }
+        let docker = DockerPage::new(home.clone());
+        if !prefs.onboarded && !existing_user {
+            if home.join(".cargo/registry/cache").exists() || home.join(".npm/_cacache").exists() {
+                prefs.picked.insert("developer");
+            }
+            if docker.has_engine() {
+                prefs.picked.insert("docker");
+            }
+        }
+        let monitor = if prefs.visible(Page::Memory) {
+            let ctx = ctx.clone();
+            Some(rustclean_monitor::Monitor::start(move || {
+                ctx.request_repaint()
+            }))
+        } else {
+            None
+        };
         let page = |id, module: Box<dyn rustclean_core::CleanupModule>| {
             ScanPage::new(id, module, home.clone(), rules.clone())
         };
@@ -61,15 +110,22 @@ impl Loaded {
             app_caches: page("appcache", Box::new(AppCachesModule::new(home.clone()))),
             browser: page("chrome", Box::new(ChromeModule::new(home.clone()))),
             developer: page("developer", Box::new(DeveloperModule::new(home.clone()))),
-            docker: DockerPage::new(home.clone()),
+            docker,
             security: SecurityPage::new(home.clone()),
-            antivirus: AntivirusPage::new(home.clone()),
             large_files: page("large", Box::new(LargeFilesModule::new(home.clone()))),
             duplicates: page("dupes", Box::new(DuplicatesModule::new(home.clone()))),
             leftovers: page("leftovers", Box::new(LeftoversModule::new(home.clone()))),
             storage: StoragePage::new(home.clone()),
+            prefs,
+            monitor,
+            memory: MemoryPage::new(home.clone()),
+            onboarding_step: if existing_user { 0 } else { 1 },
+            show_new_banner: existing_user,
+            system_reduce_motion: crate::motion::system_reduce_motion(),
             quarantine: QuarantinePage::new(home.clone(), rules.clone()),
+            history: HistoryPage::new(home.clone()),
             activity: Vec::new(),
+            recent: RecentActivity::new(home.clone()),
             disk: DiskInfo::read(),
             disk_read_at: std::time::Instant::now(),
             home,
@@ -93,12 +149,11 @@ impl Loaded {
         self.file_pages().iter().any(|p| p.is_busy())
             || self.docker.is_busy()
             || self.security.is_busy()
-            || self.antivirus.is_busy()
             || self.storage.is_busy()
     }
 
     /// Right-aligned sidebar text per page.
-    fn badge(&self, page: Page) -> Option<String> {
+    pub fn badge(&self, page: Page) -> Option<String> {
         match page {
             Page::JunkCleaner => self.junk.reclaimable().map(format_bytes),
             Page::AppCaches => self.app_caches.reclaimable().map(format_bytes),
@@ -112,29 +167,54 @@ impl Loaded {
                 let (files, bytes) = self.quarantine.total();
                 (files > 0).then(|| format_bytes(bytes))
             }
-            Page::SecurityCenter => self
-                .security
-                .summary()
-                .map(|(_, warn, notice)| (warn + notice).to_string()),
-            Page::Antivirus => self.antivirus.badge(),
+            Page::Security => self.security.badge(),
+            Page::Memory => self
+                .monitor
+                .as_ref()
+                .and_then(|m| m.latest())
+                .and_then(|s| match s.pressure {
+                    rustclean_monitor::Pressure::Warning => Some("Getting full".into()),
+                    rustclean_monitor::Pressure::Critical => Some("Under pressure".into()),
+                    _ => None,
+                }),
             _ => None,
         }
     }
 
     /// Smart Scan: every module's read-only scan plus the security audit.
     pub fn quick_scan(&mut self, ctx: &egui::Context) {
-        self.security.start_scan(ctx);
-        self.junk.start_scan(ctx);
-        self.browser.start_scan(ctx);
-        self.developer.start_scan(ctx);
-        self.leftovers.start_scan(ctx);
-        self.large_files.start_scan(ctx);
-        if self.docker.has_engine() {
+        if self.prefs.visible(Page::StorageAnalyzer) {
+            self.storage.start_overview(ctx);
+        }
+        if self.prefs.visible(Page::Security) {
+            self.security.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::JunkCleaner) {
+            self.junk.start_scan(ctx);
+            self.app_caches.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::BrowserCleaner) {
+            self.browser.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::DeveloperCleaner) {
+            self.developer.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::AppCleaner) {
+            self.leftovers.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::LargeFiles) {
+            self.large_files.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::DuplicateFinder) {
+            self.duplicates.start_scan(ctx);
+        }
+        if self.prefs.visible(Page::Docker) && self.docker.has_engine() {
             self.docker.start_scan(ctx);
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.memory.poll();
         let mut disk_changed = false;
         for p in [
             &mut self.junk,
@@ -152,13 +232,16 @@ impl Loaded {
             }
         }
         self.storage.poll_jobs();
+        self.recent.poll_jobs();
         self.quarantine.poll_jobs();
+        self.history.poll_jobs();
         self.docker.poll_jobs(ctx);
+        self.security.tick(ctx);
         self.security.poll_jobs();
-        self.antivirus.tick(ctx);
-        self.antivirus.poll_jobs();
         if disk_changed {
             self.quarantine.refresh();
+            self.history.invalidate();
+            self.recent.invalidate();
         }
         // Live disk figures: right after a cleanup, and every few seconds
         // otherwise (space is freed outside RustClean too, e.g. by emptying
@@ -185,7 +268,7 @@ impl RustCleanApp {
         if let Some(h) = &home {
             cc.egui_ctx.set_theme(theme::load_preference(h));
         }
-        let state = home.map(Loaded::new);
+        let state = home.map(|h| Loaded::new(h, &cc.egui_ctx));
         if state.is_none() {
             tracing::error!("HOME is not set or not absolute; RustClean cannot run safely");
         }
@@ -201,45 +284,26 @@ impl eframe::App for RustCleanApp {
         let appearance_before = ui.ctx().options(|o| o.theme_preference);
         let p = theme::palette(ui);
         let state = &self.state;
-        let page = &mut self.page;
-        let width = ui.ctx().content_rect().width();
-        let compact = width < 860.0;
-        if compact {
-            egui::Panel::top("topnav")
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0, p.border))
-                        .inner_margin(egui::Margin::symmetric(14, 8)),
-                )
-                .show(ui, |ui| navigation::top_bar(ui, page));
-        } else {
-            egui::Panel::left("sidebar")
-                .resizable(false)
-                .exact_size(if width < 1100.0 { 216.0 } else { 232.0 })
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0, p.border))
-                        .inner_margin(egui::Margin::symmetric(12, 8)),
-                )
-                .show(ui, |ui| {
-                    navigation::sidebar(
-                        ui,
-                        page,
-                        |pg| state.as_ref().and_then(|s| s.badge(pg)),
-                        state
-                            .as_ref()
-                            .and_then(|s| s.disk)
-                            .map(|d| (d.total, d.available)),
-                    )
-                });
+        if let Some(state) = state {
+            widgets::set_units(state.prefs.units);
+        }
+        let compact = ui.ctx().content_rect().width() < shell::SIDEBAR_MIN_WINDOW;
+        let onboarding = state
+            .as_ref()
+            .is_some_and(|s| !s.prefs.onboarded && s.onboarding_step > 0);
+        // Guided Start owns the window until the user finishes or skips it.
+        if !onboarding {
+            shell::navigation(ui, &mut self.page, self.state.as_mut());
         }
 
-        let pad = if compact { 14 } else { 28 };
+        let pad = if compact {
+            theme::space::L
+        } else {
+            theme::space::XL
+        };
         let central = egui::Frame::new()
             .fill(p.bg)
-            .inner_margin(egui::Margin::symmetric(pad, 18));
+            .inner_margin(egui::Margin::symmetric(pad as i8, theme::space::L as i8));
         egui::CentralPanel::default().frame(central).show(ui, |ui| {
             let Some(state) = &mut self.state else {
                 crate::widgets::error(
@@ -249,6 +313,25 @@ impl eframe::App for RustCleanApp {
                 return;
             };
             state.poll(ui.ctx());
+            if let Some(monitor) = &state.monitor {
+                let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
+                let cadence = if minimized { rustclean_monitor::Cadence::Paused }
+                    else if matches!(self.page, Page::Memory | Page::Dashboard) { rustclean_monitor::Cadence::Fast }
+                    else { rustclean_monitor::Cadence::Slow };
+                monitor.set_cadence(cadence);
+            }
+            crate::motion::set(ui, crate::motion::enabled(state.prefs.motion, state.system_reduce_motion));
+            if !state.prefs.onboarded && state.onboarding_step > 0 {
+                onboarding_ui(ui, state, &mut self.page);
+                return;
+            }
+            if state.show_new_banner {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("New: choose what RustClean shows you.");
+                    if ui.button("Choose tools").clicked() { state.show_new_banner = false; self.page = Page::Settings; }
+                    if ui.button("Dismiss").clicked() { state.show_new_banner = false; save_prefs(state); }
+                });
+            }
             match self.page {
                 Page::Dashboard => {
                     if let Some(go) = dashboard::ui(ui, state) {
@@ -260,22 +343,54 @@ impl eframe::App for RustCleanApp {
                         self.page = go;
                     }
                 }
-                Page::SecurityCenter => state.security.ui(ui),
-                Page::Antivirus => state.antivirus.ui(ui),
+                Page::Memory => {
+                    if state.memory.ui(ui, state.monitor.as_ref()) {
+                        state.monitor = None;
+                        sync_monitor(state, ui.ctx());
+                    }
+                }
+                Page::Security => state.security.ui(ui),
                 Page::BackupSync => backup_ui(ui),
-                Page::JunkCleaner => state.junk.ui(ui),
-                Page::AppCaches => state.app_caches.ui(ui),
-                Page::BrowserCleaner => state.browser.ui(ui),
-                Page::DeveloperCleaner => state.developer.ui(ui),
-                Page::LargeFiles => state.large_files.ui(ui),
-                Page::DuplicateFinder => state.duplicates.ui(ui),
-                Page::AppCleaner => state.leftovers.ui(ui),
-                Page::StorageAnalyzer => state.storage.ui(ui, state.disk),
+                Page::JunkCleaner
+                | Page::AppCaches
+                | Page::BrowserCleaner
+                | Page::DeveloperCleaner
+                | Page::LargeFiles
+                | Page::DuplicateFinder
+                | Page::AppCleaner => {
+                    let cleanup = match self.page {
+                        Page::JunkCleaner => &mut state.junk,
+                        Page::AppCaches => &mut state.app_caches,
+                        Page::BrowserCleaner => &mut state.browser,
+                        Page::DeveloperCleaner => &mut state.developer,
+                        Page::LargeFiles => &mut state.large_files,
+                        Page::DuplicateFinder => &mut state.duplicates,
+                        _ => &mut state.leftovers,
+                    };
+                    if let Some(go) = cleanup.ui(ui) {
+                        self.page = go;
+                    }
+                }
+                Page::StorageAnalyzer => {
+                    if let Some(go) = state.storage.ui(ui, state.disk, state.docker.reported_total_bytes()) {
+                        if go == Page::LargeFiles
+                            && let Some(scope) = state.storage.selected_scope.take() {
+                            state.large_files.set_storage_scope(scope);
+                            if state.large_files.last_scan.is_none() && !state.large_files.is_busy() {
+                                state.large_files.start_scan(ui.ctx());
+                            }
+                        }
+                        self.page = go;
+                    }
+                },
+                Page::Settings => settings_page::ui(ui, state),
                 Page::Quarantine => state.quarantine.ui(ui),
+                Page::History => {
+                    if let Some(go) = state.history.ui(ui) {
+                        self.page = go;
+                    }
+                }
                 Page::Docker => state.docker.ui(ui),
-                Page::Protection => protection_ui(ui, state),
-                Page::About => about_ui(ui, state),
-                other => planned_ui(ui, other),
             }
         });
         let appearance = ui.ctx().options(|o| o.theme_preference);
@@ -287,60 +402,143 @@ impl eframe::App for RustCleanApp {
     }
 }
 
-fn protection_ui(ui: &mut Ui, state: &Loaded) {
-    widgets::page_header(ui, Some("Settings"), "Protection", None);
-    ui.label(
-        "RustClean never removes anything in these locations, nor any folder that contains them:",
-    );
-    ui.add_space(6.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for p in state.rules.protected_locations() {
-            ui.label(RichText::new(p.display().to_string()).monospace());
-        }
-        ui.add_space(10.0);
-        ui.label("In addition:");
-        for rule in [
-            "Symbolic links are never followed and never removed.",
-            "Only regular files are removed; folders are left in place.",
-            "Every file is re-validated immediately before removal and skipped if it changed since the scan.",
-            &format!("Files are moved to the {} or RustClean quarantine, never deleted outright.", widgets::trash_name()),
-            "Unknown and Protected files cannot be selected.",
-            "Operating-system caches are not scanned.",
-            "Chrome bookmarks, passwords, history, cookies, extensions and profiles are always protected.",
-            "Developer caches are included only where removing any subset of files is harmless.",
-            "Docker is cleaned only through the Docker API, never by touching its disk image; running containers, images in use and volumes in use are never offered.",
-        ] {
-            ui.label(format!("• {rule}"));
-        }
-    });
+fn sync_monitor(state: &mut Loaded, ctx: &egui::Context) {
+    if state.prefs.visible(Page::Memory) && state.monitor.is_none() {
+        let ctx = ctx.clone();
+        state.monitor = Some(rustclean_monitor::Monitor::start(move || {
+            ctx.request_repaint()
+        }));
+    } else if !state.prefs.visible(Page::Memory) {
+        state.monitor = None;
+    }
 }
 
-fn about_ui(ui: &mut Ui, state: &Loaded) {
-    widgets::page_header(ui, Some("Settings"), "About RustClean", None);
-    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-    ui.add_space(6.0);
-    ui.add(egui::Label::new(format!(
-        "A fast, privacy-focused disk cleaner for {} written entirely in Rust. RustClean makes no network connections; Docker is reached only through its local connection.",
-        rustclean_safety::platform::CURRENT.name()
-    )).wrap());
-    ui.add_space(6.0);
-    ui.label(format!(
-        "Quarantine: {}",
-        app_data_dir(&state.home).join("Quarantine").display()
-    ));
-    ui.label(format!(
-        "Operation log: {}",
-        app_log_dir(&state.home).join("operations.jsonl").display()
-    ));
+pub(crate) fn save_prefs(state: &Loaded) {
+    if let Err(e) = prefs::save(&state.home, &state.prefs) {
+        tracing::warn!(error = %e, "could not save preferences");
+    }
+}
+
+pub(crate) fn choices(ui: &mut Ui, state: &mut Loaded) {
+    let columns = if ui.available_width() < 520.0 { 1 } else { 2 };
+    let mut changed = false;
+    crate::widgets::card_grid(ui, prefs::FEATURES.len(), columns, 8.0, |ui, i| {
+        let (id, page) = prefs::FEATURES[i];
+        let mut selected = state.prefs.picked.contains(id);
+        theme::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if ui.checkbox(&mut selected, page.title()).changed() {
+                state.prefs.toggle(id);
+                changed = true;
+            }
+            ui.label(
+                RichText::new(match id {
+                    "junk" => "Temporary files apps rebuild",
+                    "large" => "Files over 500 MB",
+                    "duplicates" => "Identical copies of the same file",
+                    "memory" => "Memory pressure and open apps",
+                    "storage" => "What fills your disk",
+                    "security" => "Startup items, file checks and system protection",
+                    "browser" => "Browser cache review",
+                    "developer" => "Build and package caches",
+                    "docker" => "Unused Docker data",
+                    "leftovers" => "Files from removed apps",
+                    _ => "",
+                })
+                .small()
+                .color(theme::palette(ui).muted),
+            );
+        });
+    });
+    if changed {
+        sync_monitor(state, ui.ctx());
+        if state.prefs.onboarded {
+            save_prefs(state);
+        }
+    }
+}
+
+fn onboarding_ui(ui: &mut Ui, state: &mut Loaded, page: &mut Page) {
+    widgets::page_header(
+        ui,
+        None,
+        "Welcome to RustClean",
+        Some(&format!(
+            "Step {} of 3 · Choose what RustClean looks after.",
+            state.onboarding_step
+        )),
+    );
+    egui::ScrollArea::vertical().show(ui, |ui| {
+    match state.onboarding_step {
+        1 => {
+            ui.label("RustClean helps you free up space and keep your computer healthy.");
+            ui.label(format!("It never removes anything without asking. File cleanups go to the {} or quarantine first.", widgets::trash_name()));
+            if ui.button("Get started →").clicked() { state.onboarding_step = 2; }
+        }
+        2 => {
+            ui.label("What should RustClean look after? You can change this later.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Recommended").clicked() { state.prefs.picked = Preferences::recommended().picked; }
+                if ui.button("Everything").clicked() { state.prefs.picked = prefs::FEATURES.iter().map(|(id, _)| *id).collect(); }
+                if ui.button("Just the basics").clicked() { state.prefs.picked = ["junk", "storage"].into(); }
+            });
+            choices(ui, state);
+            sync_monitor(state, ui.ctx());
+            if ui.button("Continue →").clicked() { state.onboarding_step = 3; }
+        }
+        _ => {
+            ui.label("Ready. Nothing has been scanned yet.");
+            let selected = prefs::FEATURES.iter().filter(|(id, _)| state.prefs.picked.contains(id)).map(|(_, page)| page.title()).collect::<Vec<_>>();
+            ui.label(format!("We'll show: {}.", if selected.is_empty() { "only Dashboard and Settings".into() } else { selected.join(", ") }));
+            if ui.button("Run my first Smart Scan").clicked() {
+                state.prefs.onboarded = true; state.onboarding_step = 0;
+                save_prefs(state); state.quick_scan(ui.ctx()); *page = Page::SmartScan;
+            }
+            if ui.button("Go to Dashboard").clicked() {
+                state.prefs.onboarded = true; state.onboarding_step = 0;
+                save_prefs(state); *page = Page::Dashboard;
+            }
+        }
+    }
+    ui.add_space(12.0);
+    if ui.button("Skip, show everything").clicked() {
+        state.prefs.picked = prefs::FEATURES.iter().map(|(id, _)| *id).collect();
+        state.prefs.onboarded = true;
+        state.onboarding_step = 0;
+        sync_monitor(state, ui.ctx()); save_prefs(state); *page = Page::Dashboard;
+    }
+    });
 }
 
 /// Placeholder: the design (storage, sync target) is not decided yet, so the
 /// page deliberately promises nothing.
 fn backup_ui(ui: &mut Ui) {
-    widgets::page_header(ui, Some("Security"), "Backup & Sync", Some("Coming soon"));
+    widgets::page_header(ui, Some("Protection"), "Backup & Sync", Some("Coming soon"));
 }
 
-fn planned_ui(ui: &mut Ui, page: Page) {
-    widgets::page_header(ui, None, page.title(), None);
-    ui.label("This module is planned for a future release.");
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_data_dir_only_home_is_not_an_existing_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(dir.path()).unwrap();
+        assert!(!has_cleanup_history(&home));
+        std::fs::create_dir_all(app_data_dir(&home)).unwrap();
+        assert!(!has_cleanup_history(&home));
+    }
+
+    #[test]
+    fn operations_log_or_quarantine_marks_existing_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(rustclean_safety::quarantine_root(&app_data_dir(&home))).unwrap();
+        assert!(has_cleanup_history(&home));
+        let dir = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(app_log_dir(&home)).unwrap();
+        std::fs::write(app_log_dir(&home).join("operations.jsonl"), b"").unwrap();
+        assert!(has_cleanup_history(&home));
+    }
 }

@@ -20,6 +20,7 @@ rustclean-security.workspace = true
 rustclean-storage.workspace = true
 rustclean-duplicates.workspace = true
 rustclean-apps.workspace = true
+rustclean-monitor.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true

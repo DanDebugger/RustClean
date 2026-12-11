@@ -78,4 +78,33 @@ impl OperationLog {
             tracing::error!(error = %e, log = %self.path.display(), "failed to write operation log");
         }
     }
+
+    /// Records a confirmed, non-file action without implying that a path was removed.
+    pub fn record_quit_app(&self, app: &str, pid: u32, outcome: &str) {
+        #[derive(Serialize)]
+        struct QuitRecord<'a> {
+            ts_unix: u64,
+            kind: &'static str,
+            app: &'a str,
+            pid: u32,
+            outcome: &'a str,
+        }
+        let record = QuitRecord {
+            ts_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            kind: "quit_app",
+            app,
+            pid,
+            outcome,
+        };
+        if let Ok(mut line) = serde_json::to_string(&record) {
+            line.push('\n');
+            let mut f = self.file.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(e) = f.write_all(line.as_bytes()) {
+                tracing::error!(error = %e, log = %self.path.display(), "failed to write operation log");
+            }
+        }
+    }
 }

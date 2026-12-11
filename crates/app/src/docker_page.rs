@@ -5,17 +5,25 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use crate::widgets::format_bytes;
 use egui::{Button, Checkbox, Color32, Id, Modal, RichText, ScrollArea, Ui};
 use egui_extras::{Column, TableBuilder};
 use rustclean_containers::{
     DockerCleanupReport, DockerOutcome, DockerPlan, DockerReport, Endpoint, ItemKind,
     discover_endpoints, execute, scan,
 };
-use rustclean_core::{SafetyClass, format_bytes};
+use rustclean_core::SafetyClass;
 
+use crate::components::{FilledButton, dialog};
 use crate::jobs::{Job, Poll};
-use crate::scan_page::open_operation_log;
+use crate::scan_page::{ClassTallies, open_operation_log};
 use crate::widgets;
+
+mod sections;
+#[cfg(test)]
+mod view_tests;
+
+use sections::Row;
 
 const KINDS: [ItemKind; 4] = [
     ItemKind::Container,
@@ -24,11 +32,24 @@ const KINDS: [ItemKind; 4] = [
     ItemKind::BuildCache,
 ];
 
+/// What a running scan was asked for. A result for anything else is stale.
+struct ScanRequest {
+    socket: PathBuf,
+    allow_volumes: bool,
+}
+
 struct ConfirmState {
     plan: DockerPlan,
     review_ack: bool,
     irreversible_ack: bool,
 }
+
+/// The item list never gets shorter than this; below it the page scrolls.
+const MIN_LIST_H: f32 = 240.0;
+/// Narrower or shorter pages show the type filter as chips, not tiles, so
+/// the list keeps its height.
+const TILES_MIN_W: f32 = 960.0;
+const TILES_MIN_WINDOW_H: f32 = 700.0;
 
 pub struct DockerPage {
     home: PathBuf,
@@ -38,11 +59,13 @@ pub struct DockerPage {
     endpoint_socket: Option<PathBuf>,
     allow_volumes: bool,
 
-    scan_job: Option<Job<Result<DockerReport, String>>>,
+    scan_job: Option<(Job<Result<DockerReport, String>>, ScanRequest)>,
     report: Option<DockerReport>,
     pub last_scan: Option<SystemTime>,
     selected: Vec<bool>,
     kind_filter: Option<ItemKind>,
+    /// Section and item rows for a filter; dropped when the report changes.
+    rows: Option<(Option<ItemKind>, Vec<Row>)>,
     /// Checkboxes and the action bar appear only after "Select".
     select_mode: bool,
     /// Item whose details pop-up is open.
@@ -67,6 +90,7 @@ impl DockerPage {
             last_scan: None,
             selected: Vec::new(),
             kind_filter: None,
+            rows: None,
             select_mode: false,
             detail: None,
             confirm: None,
@@ -85,7 +109,16 @@ impl DockerPage {
             .map(|i| i.class == SafetyClass::Safe)
             .collect();
         self.report = Some(report);
+        self.rows = None;
         self.select_mode = true;
+    }
+
+    /// Test helper: the list, read-only or in select mode.
+    #[cfg(test)]
+    pub fn view_for_test(&mut self, select: bool) {
+        self.select_mode = select;
+        self.confirm = None;
+        self.detail = None;
     }
 
     /// Test helper: open the details of the first item (or close them).
@@ -119,20 +152,32 @@ impl DockerPage {
         self.scan_job.is_some() || self.clean_job.is_some()
     }
 
-    /// (items, Safe bytes, selectable bytes) from the last scan.
-    pub fn summary(&self) -> Option<(usize, u64, u64)> {
+    /// Items of the last scan by safety class.
+    pub fn summary(&self) -> Option<ClassTallies> {
         let r = self.report.as_ref()?;
-        let safe = r
-            .items
-            .iter()
-            .filter(|i| i.class == SafetyClass::Safe)
-            .map(|i| i.size)
-            .sum();
-        Some((r.items.len(), safe, r.reclaimable()))
+        let mut tallies = ClassTallies::default();
+        for i in &r.items {
+            tallies.add(i.class, i.size);
+        }
+        Some(tallies)
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan_job.is_some()
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
     }
 
     pub fn reclaimable(&self) -> Option<u64> {
         self.report.as_ref().map(DockerReport::reclaimable)
+    }
+
+    pub fn reported_total_bytes(&self) -> Option<u64> {
+        self.report
+            .as_ref()
+            .map(|report| report.totals.values().map(|kind| kind.size).sum())
     }
 
     pub fn has_engine(&self) -> bool {
@@ -161,6 +206,32 @@ impl DockerPage {
         self.report = Some(report);
         // Indices refer to the old list.
         self.detail = None;
+        self.rows = None;
+    }
+
+    /// Turning volumes off takes effect at once: it does not wait for the
+    /// rescan, which may fail or never run.
+    fn set_allow_volumes(&mut self, allow: bool) {
+        self.allow_volumes = allow;
+        if allow {
+            return;
+        }
+        let Some(report) = &mut self.report else {
+            return;
+        };
+        for (item, selected) in report.items.iter_mut().zip(&mut self.selected) {
+            if item.kind == ItemKind::Volume {
+                *selected = false;
+                if item.class.is_selectable() {
+                    item.class = SafetyClass::Protected;
+                    item.reason =
+                        Some("volumes may hold databases; enable volume cleanup to select".into());
+                }
+            }
+        }
+        // A pending plan may still list a volume.
+        self.confirm = None;
+        self.rows = None;
     }
 
     /// Selection keyed by item, so it survives a rescan (kind + id).
@@ -188,18 +259,31 @@ impl DockerPage {
         self.error = None;
         self.endpoint_socket = Some(ep.socket.clone());
         let allow_volumes = self.allow_volumes;
+        let request = ScanRequest {
+            socket: ep.socket.clone(),
+            allow_volumes,
+        };
         match Job::spawn("docker-scan", ctx.clone(), move |_| {
             scan(&ep, allow_volumes).map_err(|e| e.to_string())
         }) {
-            Ok(j) => self.scan_job = Some(j),
+            Ok(j) => self.scan_job = Some((j, request)),
             Err(e) => self.error = Some(format!("could not start scan: {e}")),
         }
     }
 
     pub fn poll_jobs(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &self.scan_job {
+        if let Some((job, request)) = &self.scan_job {
+            let current = self.endpoint_socket.as_ref() == Some(&request.socket)
+                && self.allow_volumes == request.allow_volumes;
             match job.poll() {
                 Poll::Pending => {}
+                Poll::Done(_) if !current => {
+                    self.scan_job = None;
+                    self.error = Some(
+                        "The engine or volume setting changed during the scan, so its result was discarded. Rescan to continue."
+                            .into(),
+                    );
+                }
                 Poll::Done(Ok(report)) => {
                     self.apply_report(report);
                     self.last_scan = Some(SystemTime::now());
@@ -264,13 +348,33 @@ impl DockerPage {
 
         self.header_ui(ui, &ctx);
         if let Some(e) = &self.error {
-            widgets::error(ui, e);
+            widgets::error(ui, widgets::display_text(e));
         }
         if self.report.is_some() {
-            ui.add_space(6.0);
-            self.summary_ui(ui);
-            ui.add_space(6.0);
-            self.table_ui(ui);
+            // On short windows the page scrolls, so the list never runs
+            // into the action bar below it.
+            let viewport_h = ui.available_height();
+            ScrollArea::vertical()
+                .id_salt("docker_page")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    ui.add_space(6.0);
+                    self.summary_ui(ui);
+                    ui.add_space(6.0);
+                    let used = ui.cursor().top() - top;
+                    let h = (viewport_h - used - 4.0).max(MIN_LIST_H);
+                    let w = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_height(h);
+                            ui.set_max_height(h);
+                            self.table_ui(ui);
+                        },
+                    );
+                });
         }
         self.detail_dialog(&ctx);
         self.confirm_dialog(&ctx);
@@ -279,14 +383,16 @@ impl DockerPage {
 
     fn header_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let p = crate::theme::palette(ui);
+        // All from the engine that was scanned.
         let subtitle = match &self.report {
             Some(r) => format!(
-                "{}{} · nothing is removed without your confirmation",
-                r.endpoint.name,
-                r.server_version
-                    .as_deref()
-                    .map(|v| format!(" (Docker {v})"))
-                    .unwrap_or_default()
+                "{} · {} · {}",
+                widgets::display_text(&r.endpoint.name),
+                r.server_version.as_deref().map_or_else(
+                    || "version not reported".to_string(),
+                    |v| format!("Docker {}", widgets::display_text(v))
+                ),
+                widgets::display_text(&widgets::tilde_path(&r.endpoint.socket, &self.home)),
             ),
             None => "Scanning only asks Docker for disk usage; nothing is removed.".into(),
         };
@@ -335,6 +441,12 @@ impl DockerPage {
             self.select_mode = !self.select_mode;
         }
 
+        widgets::banner(
+            ui,
+            "Docker removals are permanent. They cannot be undone or restored.",
+            widgets::Tone::Protected,
+        );
+
         if self.endpoints.is_empty() {
             widgets::callout(
                 ui,
@@ -349,17 +461,24 @@ impl DockerPage {
                 let mut chosen = current;
                 // Name only (paths are long); the socket is on hover.
                 let width = (ui.available_width() - 16.0).clamp(120.0, 260.0);
-                egui::ComboBox::from_id_salt("docker_endpoint")
-                    .selected_text(&self.endpoints[current].name)
-                    .width(width)
-                    .show_ui(ui, |ui| {
-                        for (i, ep) in self.endpoints.iter().enumerate() {
-                            ui.selectable_value(&mut chosen, i, &ep.name)
-                                .on_hover_text(ep.socket.display().to_string());
-                        }
-                    })
-                    .response
-                    .on_hover_text(self.endpoints[current].socket.display().to_string());
+                // Locked while busy: the running job belongs to one engine.
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt("docker_endpoint")
+                        .selected_text(widgets::display_text(&self.endpoints[current].name))
+                        .width(width)
+                        .show_ui(ui, |ui| {
+                            for (i, ep) in self.endpoints.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    i,
+                                    widgets::display_text(&ep.name),
+                                )
+                                .on_hover_text(widgets::display_path(&ep.socket));
+                            }
+                        })
+                        .response
+                        .on_hover_text(widgets::display_path(&self.endpoints[current].socket));
+                });
                 if chosen != current {
                     // Results belong to one engine: never show (or act on)
                     // another engine's list under the new name.
@@ -379,26 +498,34 @@ impl DockerPage {
                 }
             }
         });
-        let before = self.allow_volumes;
-        ui.checkbox(
-            &mut self.allow_volumes,
-            "Allow selecting unused volumes (volume data cannot be recovered)",
+        let mut allow_volumes = self.allow_volumes;
+        ui.add_enabled(
+            !busy,
+            Checkbox::new(
+                &mut allow_volumes,
+                "Allow selecting unused volumes (volume data cannot be recovered)",
+            ),
         );
-        if before != self.allow_volumes && self.report.is_some() {
-            scan = true;
+        if allow_volumes != self.allow_volumes {
+            self.set_allow_volumes(allow_volumes);
+            scan |= self.report.is_some();
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "RustClean uses the Docker API only and never touches Docker's disk image. \
-                     Running containers, images they use and volumes in use are never offered. \
-                     Docker removals cannot be undone.",
-                )
-                .small()
-                .color(p.muted),
-            )
-            .wrap(),
-        );
+        egui::CollapsingHeader::new(RichText::new("How Docker cleanup works").color(p.text2))
+            .id_salt("docker_about")
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "RustClean uses the Docker API only and never touches Docker's disk image. \
+                             Running containers, images they use and volumes in use are never offered. \
+                             Docker removals cannot be undone.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            });
         if scan && !busy {
             self.start_scan(ctx);
         }
@@ -420,8 +547,9 @@ impl DockerPage {
         ui.add_space(4.0);
         let mut new_filter = None;
         let kind_filter = self.kind_filter;
-        if ui.available_width() < 640.0 {
-            // Phone width: compact filter chips instead of tiles.
+        let short = ui.ctx().content_rect().height() < TILES_MIN_WINDOW_H;
+        if ui.available_width() < TILES_MIN_W || short {
+            // Compact filter chips instead of tiles.
             ui.horizontal_wrapped(|ui| {
                 if widgets::chip(ui, kind_filter.is_none(), "All").clicked() {
                     new_filter = Some(None);
@@ -499,13 +627,64 @@ impl DockerPage {
     fn table_ui(&mut self, ui: &mut Ui) {
         let Some(report) = &self.report else { return };
         let p = crate::theme::palette(ui);
-        let visible: Vec<usize> = report
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| self.kind_filter.is_none_or(|k| i.kind == k))
-            .map(|(n, _)| n)
-            .collect();
+        let filter = self.kind_filter;
+        if self.rows.as_ref().is_none_or(|(f, _)| *f != filter) {
+            self.rows = Some((filter, sections::rows(&report.items, filter)));
+        }
+        let Some((_, rows)) = &self.rows else { return };
+        if rows.is_empty() {
+            let (title, text) = if report.items.is_empty() {
+                (
+                    "Nothing found",
+                    "Docker reported no containers, images, volumes or build cache to list.",
+                )
+            } else {
+                (
+                    "Nothing of this type",
+                    "Choose another type above to see more.",
+                )
+            };
+            widgets::empty_state(ui, egui_phosphor::regular::FUNNEL, title, text);
+            return;
+        }
+        // Docker's own estimate for a section that is one whole type.
+        let estimate = |section: sections::Section| {
+            let kind = match section {
+                sections::Section::StoppedContainers => ItemKind::Container,
+                sections::Section::UnusedImages => ItemKind::Image,
+                sections::Section::BuildCache => ItemKind::BuildCache,
+                sections::Section::Volumes => ItemKind::Volume,
+                sections::Section::InUse => return None,
+            };
+            report.totals.get(&kind).map(|t| t.reclaimable)
+        };
+        let heading = |ui: &mut Ui, section: sections::Section, items: usize, selectable: u64| {
+            ui.label(RichText::new(section.icon()).size(17.0).color(p.text2));
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} · {items}", section.title()))
+                            .strong()
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
+                let mut line = String::new();
+                if section != sections::Section::InUse {
+                    line = format!("{} selectable", format_bytes(selectable));
+                    if let Some(e) = estimate(section) {
+                        line.push_str(&format!(
+                            " · Docker estimates {} reclaimable",
+                            format_bytes(e)
+                        ));
+                    }
+                    line.push_str(" · ");
+                }
+                line.push_str(section.note());
+                ui.add(egui::Label::new(RichText::new(&line).small().color(p.muted)).truncate())
+                    .on_hover_text(line);
+            });
+        };
         let narrow = ui.available_width() < 640.0;
         let body_h = ui.text_style_height(&egui::TextStyle::Body);
         let small_h = ui.text_style_height(&egui::TextStyle::Small);
@@ -522,65 +701,89 @@ impl DockerPage {
                     egui::ScrollArea::vertical()
                         .id_salt("docker_list")
                         .auto_shrink([false, false])
-                        .show_rows(ui, row_h, visible.len(), |ui, range| {
-                            for &idx in &visible[range] {
+                        .show_rows(ui, row_h, rows.len(), |ui, range| {
+                            for row in &rows[range] {
+                                let idx = match *row {
+                                    Row::Item(idx) => idx,
+                                    Row::Section {
+                                        section,
+                                        items,
+                                        selectable,
+                                        ..
+                                    } => {
+                                        egui::Frame::new()
+                                            .fill(p.surface2)
+                                            .inner_margin(egui::Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.set_height(row_h - 17.0);
+                                                ui.horizontal(|ui| {
+                                                    heading(ui, section, items, selectable)
+                                                });
+                                            });
+                                        continue;
+                                    }
+                                };
                                 let item = &report.items[idx];
-                                let resp = egui::Frame::new()
-                                    .fill(if open_detail == Some(idx) {
-                                        p.accent_soft
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.set_height(row_h - 17.0);
-                                        ui.horizontal(|ui| {
-                                            if !select_mode {
-                                            } else if item.class.is_selectable() {
-                                                ui.checkbox(&mut selected[idx], "");
-                                            } else {
-                                                ui.add_enabled(
-                                                    false,
-                                                    Checkbox::new(&mut false, ""),
-                                                );
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&item.name)
+                                let fill = if open_detail == Some(idx) {
+                                    p.accent_soft
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let resp = widgets::clickable(ui, |ui| {
+                                    egui::Frame::new()
+                                        .fill(fill)
+                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.set_height(row_h - 17.0);
+                                            ui.horizontal(|ui| {
+                                                if !select_mode {
+                                                } else if item.class.is_selectable() {
+                                                    ui.checkbox(&mut selected[idx], "");
+                                                } else {
+                                                    ui.add_enabled(
+                                                        false,
+                                                        Checkbox::new(&mut false, ""),
+                                                    );
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(widgets::display_text(
+                                                                &item.name,
+                                                            ))
                                                             .strong()
                                                             .color(p.text),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "{} · {}",
-                                                            item.kind.label(),
-                                                            item.detail
-                                                        ))
-                                                        .small()
-                                                        .color(p.muted),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(format_bytes(item.size))
-                                                            .strong(),
+                                                        )
+                                                        .truncate(),
                                                     );
-                                                    let r = widgets::class_pill(ui, item.class);
-                                                    if let Some(reason) = &item.reason {
-                                                        r.on_hover_text(reason);
-                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(widgets::display_text(
+                                                                &item.detail,
+                                                            ))
+                                                            .small()
+                                                            .color(p.muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format_bytes(item.size))
+                                                                .strong(),
+                                                        );
+                                                        let r = widgets::class_pill(ui, item.class);
+                                                        if let Some(reason) = &item.reason {
+                                                            r.on_hover_text(widgets::display_text(
+                                                                reason,
+                                                            ));
+                                                        }
+                                                    });
                                                 });
                                             });
                                         });
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click());
+                                });
                                 if resp.clicked() {
                                     clicked = Some(idx);
                                 }
@@ -590,6 +793,8 @@ impl DockerPage {
                 }
                 let row_h = body_h + small_h + 14.0;
                 ui.push_id(("docker_table", select_mode), |ui| {
+                    // Selectable text would take the click that opens a row.
+                    ui.style_mut().interaction.selectable_labels = false;
                     TableBuilder::new(ui)
                         .striped(false)
                         .resizable(false)
@@ -609,8 +814,24 @@ impl DockerPage {
                             }
                         })
                         .body(|body| {
-                            body.rows(row_h, visible.len(), |mut row| {
-                                let idx = visible[row.index()];
+                            body.rows(row_h, rows.len(), |mut row| {
+                                let idx = match rows[row.index()] {
+                                    Row::Item(idx) => idx,
+                                    Row::Section {
+                                        section,
+                                        items,
+                                        bytes,
+                                        selectable,
+                                    } => {
+                                        row.col(|_| {});
+                                        row.col(|ui| heading(ui, section, items, selectable));
+                                        row.col(|ui| {
+                                            ui.label(RichText::new(format_bytes(bytes)).strong());
+                                        });
+                                        row.col(|_| {});
+                                        return;
+                                    }
+                                };
                                 let item = &report.items[idx];
                                 row.set_selected(open_detail == Some(idx));
                                 row.col(|ui| {
@@ -625,17 +846,17 @@ impl DockerPage {
                                     }
                                 });
                                 row.col(|ui| {
+                                    ui.add_space(crate::theme::space::XL);
                                     ui.vertical(|ui| {
-                                        ui.label(RichText::new(&item.name).color(p.text))
-                                            .on_hover_text(&item.id);
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                item.kind.label(),
-                                                item.detail
-                                            ))
-                                            .small()
-                                            .color(p.muted),
+                                            RichText::new(widgets::display_text(&item.name))
+                                                .color(p.text),
+                                        )
+                                        .on_hover_text(widgets::display_text(&item.id));
+                                        ui.label(
+                                            RichText::new(widgets::display_text(&item.detail))
+                                                .small()
+                                                .color(p.muted),
                                         );
                                     });
                                 });
@@ -645,7 +866,7 @@ impl DockerPage {
                                 row.col(|ui| {
                                     let r = widgets::class_pill(ui, item.class);
                                     if let Some(reason) = &item.reason {
-                                        r.on_hover_text(reason);
+                                        r.on_hover_text(widgets::display_text(reason));
                                     }
                                 });
                                 if row.response().clicked() {
@@ -693,8 +914,12 @@ impl DockerPage {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(&item.name).strong().size(17.0))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(widgets::display_text(&item.name))
+                                    .strong()
+                                    .size(17.0),
+                            )
+                            .truncate(),
                         );
                     });
                 });
@@ -733,9 +958,10 @@ impl DockerPage {
                 widgets::callout(
                     ui,
                     &format!(
-                        "{}  Why {}: {reason}",
+                        "{}  Why {}: {}",
                         widgets::class_icon(item.class),
-                        item.class.label()
+                        item.class.label(),
+                        widgets::display_text(reason)
                     ),
                     widgets::class_tone(item.class),
                 );
@@ -752,9 +978,9 @@ impl DockerPage {
                     };
                     row(ui, "Type", item.kind.label());
                     if !item.detail.is_empty() {
-                        row(ui, "Details", &item.detail);
+                        row(ui, "Details", &widgets::display_text(&item.detail));
                     }
-                    row(ui, "ID", &item.id);
+                    row(ui, "ID", &widgets::display_text(&item.id));
                     row(ui, "Removal", "Through the Docker API; cannot be undone");
                 });
             let impact = match item.kind {
@@ -860,26 +1086,23 @@ impl DockerPage {
         };
         let plan = &state.plan;
         let review = plan.review_count();
-        let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 720.0);
-        let modal = Modal::new(Id::new("docker_confirm")).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.label(
-                RichText::new(format!("Remove {} Docker items?", plan.items().len()))
-                    .size(20.0)
-                    .strong(),
-            );
+        let modal = dialog::show(ctx, Id::new("docker_confirm"), 720.0, |ui| {
+            dialog::title(ui, &format!("Remove {} Docker items?", plan.items().len()));
             ui.label(
                 RichText::new(format!(
                     "About {} will be freed. Docker items do not go to the {}: this cannot be undone. Docker itself refuses anything still in use.",
                     format_bytes(plan.total_size()),
                     widgets::trash_name()
                 ))
-                .color(Color32::from_rgb(220, 60, 60)),
+                .color(crate::theme::palette(ui).protected.0),
             );
             if plan.rejected() > 0 {
                 widgets::warning(
                     ui,
-                    format!("{} selected items are protected and will be skipped.", plan.rejected()),
+                    format!(
+                        "{} selected items are protected and will be skipped.",
+                        plan.rejected()
+                    ),
                 );
             }
             ui.add_space(6.0);
@@ -890,13 +1113,17 @@ impl DockerPage {
                     .auto_shrink([false, true])
                     .show_rows(ui, row_h, plan.items().len(), |ui, range| {
                         for i in &plan.items()[range] {
-                            let marker = if i.class == SafetyClass::Review { "[review] " } else { "" };
+                            let marker = if i.class == SafetyClass::Review {
+                                "[review] "
+                            } else {
+                                ""
+                            };
                             ui.label(
                                 RichText::new(format!(
                                     "{marker}{:<11} {}  {}  ({})",
                                     i.kind.slug(),
-                                    i.name,
-                                    i.detail,
+                                    widgets::display_text(&i.name),
+                                    widgets::display_text(&i.detail),
                                     format_bytes(i.size)
                                 ))
                                 .small()
@@ -935,10 +1162,7 @@ impl DockerPage {
                 {
                     action = Some(1);
                 }
-                let danger = Button::new(
-                    RichText::new("Remove permanently").strong().color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(180, 35, 24));
+                let danger = FilledButton::danger(ui, "Remove permanently");
                 if ui
                     .add_enabled(reviewed && state.irreversible_ack, danger)
                     .clicked()
@@ -1017,15 +1241,17 @@ impl DockerPage {
                 );
                 ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                     for res in &r.results {
-                        let msg = match &res.outcome {
-                            DockerOutcome::Skipped(e) => {
-                                format!("skipped {} {}: {e}", res.item.kind.slug(), res.item.name)
-                            }
-                            DockerOutcome::Failed(e) => {
-                                format!("failed  {} {}: {e}", res.item.kind.slug(), res.item.name)
-                            }
+                        let (what, e) = match &res.outcome {
+                            DockerOutcome::Skipped(e) => ("skipped", e),
+                            DockerOutcome::Failed(e) => ("failed ", e),
                             _ => continue,
                         };
+                        let msg = format!(
+                            "{what} {} {}: {}",
+                            res.item.kind.slug(),
+                            widgets::display_text(&res.item.name),
+                            widgets::display_text(e)
+                        );
                         ui.label(RichText::new(msg).small().monospace());
                     }
                 });

@@ -1,46 +1,52 @@
 //! Small shared UI helpers built on the theme tokens.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::SystemTime;
 
-use egui::{Color32, CornerRadius, Margin, Response, RichText, Ui};
+use egui::{CornerRadius, Margin, Response, RichText, Ui};
 use rustclean_core::SafetyClass;
 
+use crate::prefs::UnitPref;
 use crate::theme::{self, palette};
 
-#[derive(Clone, Copy)]
-pub enum Tone {
-    Safe,
-    Review,
-    Protected,
-    Unknown,
-    Info,
+static DISPLAY_UNITS: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_units(units: UnitPref) {
+    DISPLAY_UNITS.store(u8::from(units == UnitPref::Binary), Ordering::Relaxed);
 }
 
-fn tone_colors(ui: &Ui, tone: Tone) -> (Color32, Color32) {
-    let p = palette(ui);
-    match tone {
-        Tone::Safe => p.safe,
-        Tone::Review => p.review,
-        Tone::Protected => p.protected,
-        Tone::Unknown => p.unknown,
-        Tone::Info => p.info,
+pub fn format_bytes(bytes: u64) -> String {
+    if DISPLAY_UNITS.load(Ordering::Relaxed) == 0 {
+        return rustclean_core::format_bytes(bytes);
     }
+    format_binary(bytes)
 }
 
-/// A rounded status label. Colour is always paired with text. Drawn at its
-/// natural size so it never stretches to a table row's height.
+fn format_binary(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64;
+    let mut unit = "bytes";
+    for candidate in UNITS {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = candidate;
+    }
+    format!("{value:.1} {unit}")
+}
+
+pub use crate::components::{
+    Tone, badge, banner, callout, compact_banner, empty_state, header_with_action, loading_state,
+    page_header, section_header,
+};
+
+/// A status badge with the tone's own icon.
 pub fn pill(ui: &mut Ui, text: impl Into<String>, tone: Tone) -> Response {
-    let (fg, bg) = tone_colors(ui, tone);
-    let font = egui::FontId::proportional(11.5);
-    let galley = ui.painter().layout_no_wrap(text.into(), font, fg);
-    let pad = egui::vec2(8.0, 3.0);
-    let size = galley.size() + pad * 2.0;
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, CornerRadius::same(255), bg);
-        ui.painter().galley(rect.min + pad, galley, fg);
-    }
-    resp
+    badge(ui, crate::components::tone_icon(tone), text, tone)
 }
 
 /// Lays out `n` cards in a responsive grid of `cols` columns.
@@ -144,47 +150,16 @@ pub fn class_icon(class: SafetyClass) -> &'static str {
 }
 
 pub fn class_pill(ui: &mut Ui, class: SafetyClass) -> Response {
-    pill(
-        ui,
-        format!("{}  {}", class_icon(class), class.label()),
-        class_tone(class),
-    )
+    badge(ui, class_icon(class), class.label(), class_tone(class))
 }
 
 /// An inline warning banner.
 pub fn warning(ui: &mut Ui, text: impl Into<String>) {
-    let (fg, bg) = tone_colors(ui, Tone::Review);
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.label(RichText::new(format!("⚠  {}", text.into())).color(fg));
-        });
+    crate::components::warning(ui, &text.into());
 }
 
 pub fn error(ui: &mut Ui, text: impl Into<String>) {
-    let (fg, bg) = tone_colors(ui, Tone::Protected);
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text.into()).color(fg));
-        });
-}
-
-/// Page header: optional breadcrumb, title and subtitle.
-pub fn page_header(ui: &mut Ui, crumb: Option<&str>, title: &str, subtitle: Option<&str>) {
-    let p = palette(ui);
-    if let Some(c) = crumb {
-        ui.label(RichText::new(c).color(p.muted).small());
-    }
-    ui.label(RichText::new(title).size(24.0).strong().color(p.text));
-    if let Some(s) = subtitle {
-        ui.label(RichText::new(s).color(p.muted));
-    }
-    ui.add_space(6.0);
+    crate::components::error(ui, &text.into());
 }
 
 /// A card with a title, a large value and an optional detail line.
@@ -214,64 +189,6 @@ pub fn time_ago(t: SystemTime) -> String {
         3600..86400 => format!("{} h ago", secs / 3600),
         _ => format!("{} days ago", secs / 86400),
     }
-}
-
-/// Full-width coloured banner with an icon.
-pub fn banner(ui: &mut Ui, text: &str, tone: Tone) {
-    let (fg, bg) = tone_colors(ui, tone);
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.35)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(egui_phosphor::regular::WARNING)
-                        .color(fg)
-                        .size(16.0),
-                );
-                ui.add(egui::Label::new(RichText::new(text).color(fg)).wrap());
-            });
-        });
-    ui.add_space(6.0);
-}
-
-/// Coloured explanation box (e.g. "Why Safe: …").
-pub fn callout(ui: &mut Ui, text: &str, tone: Tone) {
-    let (fg, bg) = tone_colors(ui, tone);
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).color(fg)).wrap());
-        });
-}
-
-/// Page header with an action area on the right; stacks on narrow widths.
-pub fn header_with_action(
-    ui: &mut Ui,
-    crumb: Option<&str>,
-    title: &str,
-    subtitle: Option<&str>,
-    actions: impl FnOnce(&mut Ui),
-) {
-    if ui.available_width() < 560.0 {
-        page_header(ui, crumb, title, subtitle);
-        ui.horizontal_wrapped(actions);
-        ui.add_space(4.0);
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 260.0).max(200.0));
-            page_header(ui, crumb, title, subtitle);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
-    });
 }
 
 /// A rounded filter chip.
@@ -307,7 +224,7 @@ pub fn list_row(
         egui::Color32::TRANSPARENT
     };
     let fg = if active { p.accent } else { p.text2 };
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(8, 6))
@@ -348,7 +265,17 @@ pub fn list_row(
             });
         })
         .response
-        .interact(egui::Sense::click())
+        .interact(egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            active,
+            format!("{label}, {value}"),
+        )
+    });
+    crate::components::focus_ring(ui, &resp);
+    resp
 }
 
 /// `path` itself with the home directory shortened to `~`.
@@ -508,6 +435,19 @@ pub fn short_path(path: &std::path::Path, home: &std::path::Path) -> String {
     }
 }
 
+/// Text from outside RustClean (file contents, process names), made safe to
+/// show: no control or direction-override characters, capped in length. For
+/// display only.
+pub fn display_text(s: &str) -> String {
+    rustclean_core::oplog_reader::sanitize_text(s)
+}
+
+/// [`display_text`] for a path, without the length cap so the file name is
+/// never cut off. For display only: operations must use the original path.
+pub fn display_path(path: &std::path::Path) -> String {
+    rustclean_core::oplog_reader::strip_unsafe_chars(&path.to_string_lossy())
+}
+
 /// A file name, prefixed with the recommendation sparkle when
 /// `recommended`. One text run, so it is no taller than a plain label.
 pub fn file_name_label(ui: &mut Ui, name: &str, recommended: bool) -> Response {
@@ -531,8 +471,52 @@ pub fn file_name_label(ui: &mut Ui, name: &str, recommended: bool) -> Response {
     }
 }
 
+/// How `rustclean_junk`'s classifiers start the reason for a running app.
+const OWNER_RUNNING: &str = "owning app appears to be running (";
+/// The Junk Cleaner's reason for files in the temporary folder.
+const TEMP_MAY_BE_IN_USE: &str = "temporary file; may belong to a running app";
+
+/// Whether the scan found the file's app running. The reason says so; nothing
+/// here claims an app is *not* running. Whole phrases only: a reason may quote
+/// a path (Duplicate Finder), and a folder can be called "running".
+pub fn in_use(c: &rustclean_core::Candidate) -> bool {
+    c.reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(OWNER_RUNNING) || r == TEMP_MAY_BE_IN_USE)
+}
+
+/// The status of a file: "In use", "Recommended" or nothing.
+pub fn file_status(ui: &mut Ui, c: &rustclean_core::Candidate, recommended: bool) {
+    if in_use(c) {
+        badge(ui, egui_phosphor::regular::PLAY, "In use", Tone::Review)
+            .on_hover_text("Its app was running during the scan");
+    } else if recommended {
+        badge(
+            ui,
+            egui_phosphor::regular::SPARKLE,
+            "Recommended",
+            Tone::Safe,
+        )
+        .on_hover_text("Safe cache data, unchanged for at least a day");
+    }
+}
+
+/// A whole area that can be clicked, underneath its own widgets: a checkbox
+/// inside it still gets its own clicks.
+pub fn clickable(ui: &mut Ui, content: impl FnOnce(&mut Ui)) -> Response {
+    let builder = egui::UiBuilder::new().sense(egui::Sense::click());
+    ui.scope_builder(builder, |ui| {
+        // Selectable text would take the click.
+        ui.style_mut().interaction.selectable_labels = false;
+        content(ui);
+    })
+    .response
+}
+
 /// One file as a stacked card row (narrow layout). `selected` is `None`
-/// outside select mode (no checkbox).
+/// outside select mode (no checkbox). `tag` is a module's word about the
+/// file, shown before its folder.
+#[allow(clippy::too_many_arguments)]
 pub fn file_card(
     ui: &mut Ui,
     selected: Option<&mut bool>,
@@ -541,47 +525,60 @@ pub fn file_card(
     recommended: bool,
     height: f32,
     home: &std::path::Path,
+    tag: Option<&str>,
 ) -> Response {
     let p = palette(ui);
     let fill = if active { p.accent_soft } else { p.surface };
-    egui::Frame::new()
-        .fill(fill)
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_height(height - 17.0);
-            ui.horizontal(|ui| {
-                match selected {
-                    None => {}
-                    Some(s) if c.class.is_selectable() => {
-                        ui.checkbox(s, "");
+    clickable(ui, |ui| {
+        egui::Frame::new()
+            .fill(fill)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(height - 17.0);
+                ui.horizontal(|ui| {
+                    match selected {
+                        None => {}
+                        Some(s) if c.class.is_selectable() => {
+                            ui.checkbox(s, "");
+                        }
+                        Some(_) => {
+                            ui.add_enabled(false, egui::Checkbox::new(&mut false, ""));
+                        }
                     }
-                    Some(_) => {
-                        ui.add_enabled(false, egui::Checkbox::new(&mut false, ""));
-                    }
-                }
-                ui.vertical(|ui| {
-                    file_name_label(ui, &c.file_name(), recommended);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(short_path(&c.path, home))
-                                .small()
-                                .monospace()
-                                .color(p.muted),
-                        )
-                        .truncate(),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(rustclean_core::format_bytes(c.disk_usage)).strong(),
+                    ui.vertical(|ui| {
+                        file_name_label(ui, &display_text(&c.file_name()), false);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tagged_folder(c, home, tag))
+                                    .small()
+                                    .monospace()
+                                    .color(p.muted),
+                            )
+                            .truncate(),
                         );
-                        class_pill(ui, c.class);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format_bytes(c.disk_usage)).strong());
+                            class_pill(ui, c.class);
+                            file_status(ui, c, recommended);
+                        });
                     });
                 });
             });
-        })
-        .response
-        .interact(egui::Sense::click())
+    })
+}
+
+/// A file's folder, after the module's tag if it has one.
+pub fn tagged_folder(
+    c: &rustclean_core::Candidate,
+    home: &std::path::Path,
+    tag: Option<&str>,
+) -> String {
+    let folder = display_text(&short_path(&c.path, home));
+    match tag {
+        Some(tag) => format!("{tag} · {folder}"),
+        None => folder,
+    }
 }
 
 /// What this system calls its trash: "Recycle Bin" on Windows.
@@ -598,6 +595,18 @@ pub fn method_label(m: rustclean_core::RemovalMethod) -> String {
     match m {
         rustclean_core::RemovalMethod::Trash => format!("Move to {}", trash_name()),
         rustclean_core::RemovalMethod::Quarantine => m.label().to_string(),
+    }
+}
+
+/// How a logged operation was done, in the system's own words.
+pub fn history_method_label(kind: &rustclean_core::HistoryKind) -> String {
+    use rustclean_core::{HistoryKind, RemovalMethod};
+    match kind {
+        HistoryKind::Trash => method_label(RemovalMethod::Trash),
+        HistoryKind::Quarantine => method_label(RemovalMethod::Quarantine),
+        HistoryKind::DockerApi => "Docker (API)".into(),
+        HistoryKind::QuitApp { .. } => "Quit app".into(),
+        HistoryKind::Other(_) => "Other action".into(),
     }
 }
 
@@ -632,34 +641,6 @@ pub fn reveal_in_file_manager(path: &std::path::Path) {
     }
 }
 
-/// A bottom-right toast.
-pub fn toast(ctx: &egui::Context, id: egui::Id, text: &str) {
-    egui::Area::new(id)
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -96.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let p = palette(ui);
-            theme::card(ui)
-                .shadow(egui::Shadow {
-                    offset: [0, 10],
-                    blur: 28,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(45),
-                })
-                .show(ui, |ui| {
-                    ui.set_max_width(340.0_f32.min(ctx.content_rect().width() - 40.0));
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(egui_phosphor::regular::CHECK_CIRCLE)
-                                .color(p.safe.0)
-                                .size(18.0),
-                        );
-                        ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
-                    });
-                });
-        });
-}
-
 /// The dark floating action bar: summary and "Select all safe"/"Clear" on
 /// the left, `right` (main actions) on the right; wraps on narrow widths.
 /// Returns (select_all_safe, clear) clicks.
@@ -668,27 +649,30 @@ pub fn action_bar(ui: &mut Ui, summary: &str, right: impl FnOnce(&mut Ui)) -> (b
     let mut clear = false;
     egui::Frame::new()
         .fill(theme::INK)
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(theme::radius::CONTAINER))
         .inner_margin(Margin::symmetric(16, 10))
-        .shadow(egui::Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(50),
-        })
+        .shadow(theme::float_shadow())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let link = |ui: &mut Ui, t: &str| {
-                ui.add(
-                    egui::Button::new(RichText::new(t).color(egui::Color32::from_gray(190)))
-                        .frame(false),
-                )
-                .clicked()
+                let resp = ui.add(
+                    egui::Button::new(RichText::new(t).color(theme::ON_INK_MUTED)).frame(false),
+                );
+                // A frameless button draws no focus state of its own.
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        resp.rect.expand(2.0),
+                        CornerRadius::same(theme::radius::CONTROL),
+                        egui::Stroke::new(2.0, theme::ON_INK),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                resp.clicked()
             };
             let narrow = ui.available_width() < 520.0;
             let mut right = Some(right);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(summary).strong().color(egui::Color32::WHITE));
+                ui.label(RichText::new(summary).strong().color(theme::ON_INK));
                 select_safe = link(
                     ui,
                     &format!("{}  Select all safe", egui_phosphor::regular::CHECKS),
@@ -711,6 +695,13 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn binary_units_are_explicit() {
+        assert_eq!(format_binary(0), "0 bytes");
+        assert_eq!(format_binary(1024), "1.0 KiB");
+        assert_eq!(format_binary(1024 * 1024), "1.0 MiB");
+    }
 
     #[test]
     fn civil_dates() {

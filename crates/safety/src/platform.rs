@@ -322,6 +322,19 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     b.create(path)
 }
 
+/// Creates a new file readable only by the current user. Fails if anything,
+/// including a link, is already at `path`.
+pub fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
 /// Opens a file for appending, creating it readable only by the current user.
 pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();

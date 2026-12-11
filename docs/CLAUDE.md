@@ -72,15 +72,16 @@ Before shipping a new location or rule, run the matching read-only example
 
 | Crate | Responsibility |
 |---|---|
-| `crates/safety` | `platform.rs` (**all** OS-specific code), protected paths, `PathValidator`, Trash and quarantine (restore, purge) |
-| `crates/core` | `Scanner` (read-only), classifiers, `CleanupPlan` → `ApprovedPlan`, `Cleaner`, operation log, the `CleanupModule` trait |
+| `crates/safety` | `platform.rs` (OS-specific paths, protected lists and file helpers), protected paths, `PathValidator`, Trash and quarantine (restore, purge) |
+| `crates/core` | `Scanner` (read-only), classifiers, `CleanupPlan` → `ApprovedPlan`, `Cleaner`, operation log and its read-only reader (`oplog_reader`), the `CleanupModule` trait |
 | `crates/browser` | Chrome detection, cache targets, protected-data classifier |
 | `crates/junk` | Junk Cleaner, App Caches, Developer Cleaner, running-app detection |
-| `crates/storage` | Storage Analyzer, Large Files, `DataFileClassifier`, personal-folder roots |
+| `crates/storage` | Read-only Storage overview and folder explorer, Large Files, `DataFileClassifier`, personal-folder roots |
+| `crates/monitor` | Read-only memory sampler and identity-checked polite macOS app quit (contains its own `cfg`-gated OS code) |
 | `crates/duplicates` | Duplicate Finder (size → partial → full BLAKE3) |
 | `crates/apps` | Installed-app detection, App Leftovers (+ `SensitiveClassifier`) |
 | `crates/containers` | Docker via `bollard`; Tokio stays inside this crate |
-| `crates/security` | Read-only persistence audit (LaunchAgents, autostart, Startup folder) and protection status (Gatekeeper, Defender, ClamAV) |
+| `crates/security` | Read-only persistence and running-process audits, bounded local file scan, and system protection status (OS-specific audit code, such as Windows Run keys and macOS launchd, lives here behind `cfg`, not in `platform.rs`); writes only its own state (`store.rs`: baseline, ignore list and timeline under the app data folder) |
 | `crates/app` | The `rustclean` binary: egui UI, pages, theme, widgets, screenshot tests |
 | `scripts/release.sh` | Builds `dist/` packages (macOS `.dmg`, Windows `.zip`) |
 
@@ -110,6 +111,8 @@ cargo run --release -p rustclean-duplicates --example find_dupes
 cargo run -p rustclean-containers --example docker_dry_run
 cargo run -p rustclean-security --example persistence_audit
 cargo run -p rustclean-security --example protection_status
+cargo run -p rustclean-security --example running_audit
+cargo run -p rustclean-security --example security_report   # every detection by rule ID; add a folder in $HOME to check its files
 
 # Real end-to-end Trash check: moves ONE file it creates itself to your Trash
 cargo run -p rustclean-core --example trash_e2e
@@ -136,8 +139,8 @@ and only after raising `rust-version`. Windows release builds need
    it doesn't apply.
 4. Default to **Review** unless the files are provably rebuilt on demand.
    Put the "why" in `with_reason`, because the UI shows it to the user.
-5. Add a `ScanPage` in `crates/app/src/app.rs` (`Loaded`), a `Page` entry and
-   icon in `navigation.rs`, and a badge if useful. Decide whether it belongs
+5. Add a `ScanPage` in `crates/app/src/app.rs` (`Loaded`), a `Page` entry,
+   icon and group in `navigation.rs`, and a badge if useful. Decide whether it belongs
    in Smart Scan (avoid double counting with another module).
 6. Write tests against a `tempfile` fixture home (below), add a read-only
    example, and run it on a real machine.
@@ -145,13 +148,21 @@ and only after raising `rust-version`. Windows release builds need
 
 ## UI conventions
 
-- **Colours and sizes come from `theme.rs`** (`palette(ui)`, `card`,
-  `primary_button`, `INK`). Don't hard-code colours; the theme has light
-  and dark palettes.
-- **Use the shared widgets** (`widgets.rs`): `pill`/`class_pill` (always
-  colour *and* text), `banner`, `callout`, `chip`, `card_grid`,
-  `header_with_action`, `action_bar`, `toast`, `short_path`, `trash_name`
-  / `method_label`, `reveal_label`.
+- **Colours and sizes come from `theme.rs`** (`palette(ui)`, `size`,
+  `space`, `radius`, `card`, `primary_button`). Don't hard-code colours. Use
+  palette colours for text; `theme::brand` hues are for icons and chart fills
+  only. A test checks the contrast of every text pair, so add new pairs to it.
+- **Shared components live in `components/`**: badges, banners, page and
+  section headers, empty/loading states, charts and chart legend, filled (primary and
+  danger) buttons and the dialog frame. The dialog frame holds no logic:
+  each page keeps its own acknowledgements. Custom clickable widgets need
+  `widget_info` and `components::focus_ring`.
+- **Use the shared widgets** (`widgets.rs`): `pill`/`badge`/`class_pill`
+  (always icon *and* text; don't put an icon in the text), `banner`,
+  `callout`, `chip`, `card_grid`, `header_with_action`, `action_bar`,
+  `file_status`, `empty_state`, `loading_state`, `section_header`,
+  `short_path`, `display_path` / `display_text` (for names and reasons that
+  come from disk), `trash_name` / `method_label`, `reveal_label`.
 - **Responsive layout is required.** Breakpoints on *content* width:
   - ≥ 960 px: categories list + file table
   - 640–960 px: category/safety dropdowns, table fills the remaining height
@@ -161,11 +172,19 @@ and only after raising `rust-version`. Windows release builds need
   layout, never panels that take list space. Lists are read-only until the
   user enters selection mode (`select_mode`): checkboxes, "Select shown" and
   the action bar exist only there. Height matters too: the file list gets what is left of
-  the window (min `MIN_LIST_H`), and windows under 640 px tall get one-line
+  the window (min `MIN_LIST_H`), short windows get a one-line summary and
   banners. Below an 860 px window the sidebar becomes a page picker. Use
   `card_grid` for card rows; `ui.columns` misbehaved at one column (a card
   disappeared). Wrap long text (`Label::wrap`), truncate single-line labels
   next to a value, and use `horizontal_wrapped` for button rows.
+- **Cleanup pages** (`scan_page/`): don't count or group candidates per frame
+  (use `stats.rs`), and never reorder `candidates`, `selected` or
+  `recommended`; sort the visible indices.
+- **Module views** (`scan_page/views/`) only group and describe. Selection and
+  cleanup stay in `ScanPage`. A new Developer Cleaner category also needs an
+  ecosystem in `views/developer.rs`.
+- **Clickable cards that contain a checkbox** use `widgets::clickable`;
+  adding `interact` over a drawn card swallows the checkbox click.
 - **Name things the way the OS does.** Never hard-code "Trash" or "Finder":
   use `widgets::trash_name()` ("Recycle Bin" on Windows), `method_label`
   and `reveal_label`.
