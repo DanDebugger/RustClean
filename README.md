@@ -5,12 +5,12 @@ Safety first: scanning never deletes, every removal is confirmed, re-validated
 and reversible (Trash or quarantine), and RustClean makes no network
 connections.
 
-## Status — v0.1.1
+## Status — v0.2.0
 
-The v0.2 work in this checkout adds a live Memory page, a read-only Storage
+Version 0.2.0 adds a live Memory page, a read-only Storage
 overview, Guided Start, selected-tool visibility, and confirmed polite quit for
-eligible macOS apps. These changes are under development and are not a tagged
-release. The storage overview reports only locations it can read; its
+eligible macOS apps. It is a test build, not yet signed or notarized.
+The storage overview reports only locations it can read; its
 "System & other" slice includes unscanned locations, and it does not open
 Photos libraries. Cached memory is managed by the operating system and is
 never purged by RustClean.
