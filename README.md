@@ -5,11 +5,14 @@ Safety first: scanning never deletes, every removal is confirmed, re-validated
 and reversible (Trash or quarantine), and RustClean makes no network
 connections.
 
-## Status — v0.2.0
+## Status — v0.3.0
 
-Version 0.2.0 adds a live Memory page, a read-only Storage
-overview, Guided Start, selected-tool visibility, and confirmed polite quit for
-eligible macOS apps. It is a test build, not yet signed or notarized.
+Version 0.3.0 adds **Backup** (copy folders you pick to a folder or drive you
+choose, verify every copy, and restore into a new folder) and Browser Cleaner
+support for Microsoft Edge, Brave, Vivaldi, Chromium and Arc on macOS (Review
+only until verified on a real machine). It builds on 0.2.0's Memory page,
+read-only Storage overview, Guided Start and confirmed polite quit for eligible
+macOS apps. It is a test build, not yet signed or notarized.
 The storage overview reports only locations it can read; its
 "System & other" slice includes unscanned locations, and it does not open
 Photos libraries. Cached memory is managed by the operating system and is

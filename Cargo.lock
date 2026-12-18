@@ -3255,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-apps"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plist",
  "rustclean-core",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-backup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-browser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustclean-core",
  "rustclean-safety",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-containers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bollard",
  "rustclean-core",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rayon",
  "rustclean-safety",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-duplicates"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "rayon",
@@ -3365,7 +3365,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-junk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "plist",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-monitor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "objc2-app-kit 0.3.2",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-safety"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-security"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3421,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "rustclean-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rayon",
  "rustclean-core",
