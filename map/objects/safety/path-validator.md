@@ -17,14 +17,14 @@ Between scan and cleanup the disk can change: a file is edited, replaced by a sy
 
 ## Shape
 
-`validate_for_removal` (`validator.rs:121`) runs in order: lexical check (absolute, no `.`/`..`, not protected) → not found → symlink → not a regular file → real (canonicalised) parent not protected → inside an approved root → fingerprint unchanged → not locked → parent writable. `new` drops approved roots that are themselves protected, so a caller cannot widen scope onto a protected location.
+`validate_for_removal` (`validator.rs:121`) runs in order: lexical check (absolute, no `.`/`..`, not protected, [content guard](content-guard.md) match) → not found → symlink → not a regular file → real (canonicalised) path not protected and no content-guard match (a symlinked parent into `.git` or a database folder is refused) → inside an approved root → fingerprint unchanged → not locked → parent writable. `new` drops approved roots that are themselves protected, so a caller cannot widen scope onto a protected location.
 
 Citations: `crates/safety/src/validator.rs:67`, `:100`, `:121`
 
 ## Connected to
 
 - **owned-by:** [Cleaner](cleaner.md)
-- **joins:** [ProtectionRules](protection-rules.md), `FileFingerprint` (`validator.rs:21`), `platform::{canonicalize, is_locked, can_remove_from}`
+- **joins:** [ProtectionRules](protection-rules.md), [content guard](content-guard.md), `FileFingerprint` (`validator.rs:21`), `platform::{canonicalize, is_locked, can_remove_from}`
 - **looks-like-but-is-not:** [BaseClassifier](../scanning/classifier.md), which runs at scan time and can only advise
 
 ## If you change this

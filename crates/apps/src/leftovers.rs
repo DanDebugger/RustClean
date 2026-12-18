@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use rustclean_core::{
     Classification, Classifier, CleanupModule, SafetyClass, ScanSpec, ScanTarget,
 };
+use rustclean_safety::content_guard::sensitive_reason_below;
+use rustclean_safety::platform::process_home_forms;
 use rustclean_safety::{Os, platform};
 
 use crate::detector::installed_apps;
@@ -68,38 +70,13 @@ fn is_reverse_dns(id: &str) -> bool {
         && id.split('.').count() >= 3
 }
 
-/// Path fragments that suggest keys or credentials. Anything matching is
-/// `Protected`, even inside a genuine leftover.
-const SENSITIVE: &[&str] = &[
-    "wallet",
-    "identity",
-    "identities",
-    "keys",
-    "keystore",
-    "keychain",
-    "credential",
-    "secret",
-    "seed",
-    "mnemonic",
-    ".pem",
-    ".key",
-    ".p12",
-    ".pfx",
-    "id_rsa",
-    "id_ed25519",
-];
-
 /// Raises anything that looks like key material to `Protected`.
 pub struct SensitiveClassifier;
 
 impl Classifier for SensitiveClassifier {
     fn classify(&self, path: &Path, _: bool, _: &ScanTarget) -> Classification {
-        let lower = path.to_string_lossy().to_lowercase();
-        match SENSITIVE.iter().find(|s| lower.contains(*s)) {
-            Some(s) => Classification::new(
-                SafetyClass::Protected,
-                format!("may contain keys or credentials (\"{s}\"); never removed"),
-            ),
+        match sensitive_reason_below(path, process_home_forms()) {
+            Some(r) => Classification::new(SafetyClass::Protected, r),
             None => Classification::new(SafetyClass::Safe, None),
         }
     }
@@ -389,6 +366,41 @@ mod tests {
         assert!(is_reverse_dns("com.x.App"));
         assert!(!is_reverse_dns("Slack"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_protects_files_inside_a_genuine_leftover() {
+        use rustclean_core::{CleanupPlan, Progress, RemovalMethod, Scanner};
+        use rustclean_safety::ProtectionRules;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = platform::canonicalize(tmp.path()).unwrap();
+        let dir = home.join("Library/Application Support/com.gone.Editor");
+        let guarded = ["data.sqlite", "id_rsa", "logins.json", "disk.vmdk"];
+        fs::create_dir_all(&dir).unwrap();
+        for name in guarded.iter().chain(["prefs.txt"].iter()) {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let m = LeftoversModule::with_installed(home.clone(), &[], &[]);
+        // No domain classifier: the base classifier alone must protect.
+        let report = Scanner::new(ProtectionRules::for_home(&home)).scan(
+            m.targets(),
+            None,
+            &Progress::new(),
+        );
+        for g in guarded {
+            let c = report
+                .candidates
+                .iter()
+                .find(|c| c.path.ends_with(g))
+                .unwrap_or_else(|| panic!("{g} missing"));
+            assert_eq!(c.class, SafetyClass::Protected, "{g}");
+            assert!(c.reason.is_some(), "{g}");
+        }
+        let plan =
+            CleanupPlan::from_selection(report.candidates.iter(), RemovalMethod::Trash, true);
+        let planned: Vec<_> = plan.items().iter().map(|i| i.path.clone()).collect();
+        assert_eq!(planned, vec![dir.join("prefs.txt")]);
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +415,9 @@ mod sensitive_tests {
             "/x/identity/default.pem",
             "/x/Keys/a",
             "/x/id_ed25519",
+            "/x/Profiles/abc/logins.json",
+            "/x/Profiles/abc/key4.db",
+            "/x/Profiles/abc/cert9.db",
         ] {
             assert_eq!(
                 SensitiveClassifier.classify(Path::new(p), false, &t).class,

@@ -11,15 +11,17 @@
 //! * A cache whose app is running is raised to `Review`.
 //! * Recent logs, crash reports and temporary files are `Review`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustclean_core::{
-    Classification, Classifier, CleanupModule, DAY, SafetyClass, ScanSpec, ScanTarget,
+    Classification, Classifier, CleanupModule, DAY, PlannedItem, SafetyClass, ScanSpec, ScanTarget,
 };
 
+use crate::app_caches::AppIndex;
 use crate::developer::dev_owned_cache_names;
-use crate::running_apps::RunningApps;
+use crate::running_apps::{Owner, OwnerCache, RunningApps, display_owner, running_warning};
 use rustclean_safety::{Os, platform};
 
 pub const APP_CACHES: &str = "Application caches";
@@ -57,7 +59,16 @@ const APPLE_CACHE_NAMES: &[&str] = &[
 /// `parent/child`).
 pub(crate) fn other_module_caches() -> &'static [&'static str] {
     match platform::CURRENT {
-        Os::MacOs => &["Google/Chrome"],
+        // Chrome is a parent/child pair; the other browsers' whole cache
+        // folders belong to the Browser Cleaner (see `rustclean_browser`).
+        Os::MacOs => &[
+            "Google/Chrome",
+            "Microsoft Edge",
+            "BraveSoftware",
+            "Vivaldi",
+            "Arc",
+            "Chromium",
+        ],
         Os::Linux => &["google-chrome", "mozilla", "chromium"],
         _ => &[],
     }
@@ -146,6 +157,10 @@ fn installer_extensions() -> &'static [&'static str] {
 pub struct JunkModule {
     home: PathBuf,
     temp_dir: Option<PathBuf>,
+    /// Installed apps, read on `refresh`; only used to give running owners
+    /// their plain display names in the cleanup warning.
+    apps: AppIndex,
+    owner_cache: OwnerCache,
 }
 
 impl JunkModule {
@@ -153,20 +168,44 @@ impl JunkModule {
         Self {
             home,
             temp_dir: user_temp_dir(),
+            apps: AppIndex::default(),
+            owner_cache: OwnerCache::default(),
         }
     }
 
     /// For tests: explicit temp directory.
     pub fn with_temp_dir(home: PathBuf, temp_dir: Option<PathBuf>) -> Self {
-        Self { home, temp_dir }
+        Self {
+            home,
+            temp_dir,
+            apps: AppIndex::default(),
+            owner_cache: OwnerCache::default(),
+        }
+    }
+
+    /// For tests: explicit app index.
+    pub fn with_apps(mut self, apps: AppIndex) -> Self {
+        self.apps = apps;
+        self
+    }
+
+    /// Plain name of the app behind a cache owner key: the installed app's
+    /// name when the key matches one, else the key without updater suffix.
+    fn owner_name(&self, key: &str) -> String {
+        match self.apps.resolve(key) {
+            (name, Some(_)) => name,
+            _ => display_owner(key).to_string(),
+        }
     }
 
     fn caches_dir(&self) -> PathBuf {
         platform::user_cache_dir(&self.home)
     }
 
-    /// Builds the scan spec using the given running-app snapshot.
-    pub fn prepare_scan_with(&self, running: RunningApps) -> ScanSpec {
+    /// The scan targets and, for each cache root, the owner key used to
+    /// detect a running app. Shared by the scan and by the pre-cleanup
+    /// running-app check so both use the same owner logic.
+    fn targets_with_owners(&self) -> (Vec<ScanTarget>, HashMap<PathBuf, Vec<String>>) {
         let mut targets = Vec::new();
         match platform::CURRENT {
             Os::MacOs => {
@@ -188,7 +227,35 @@ impl JunkModule {
                 .extensions(installer_extensions())
                 .with_reason("installer in Downloads; remove once the app is installed"),
         );
+        let owners = targets
+            .iter()
+            .filter_map(|t| Some((t.root.clone(), vec![cache_owner(t)?.to_string()])))
+            .collect();
+        (targets, owners)
+    }
+
+    /// Builds the scan spec using the given running-app snapshot.
+    pub fn prepare_scan_with(&self, running: RunningApps) -> ScanSpec {
+        let (targets, _) = self.targets_with_owners();
         ScanSpec::new(targets, Some(Box::new(JunkClassifier { running })))
+    }
+
+    /// The apps that own the planned caches, as (name, owner keys). Roots
+    /// that are not cache folders (logs, temp files, installers) or that the
+    /// current layout no longer lists contribute nothing.
+    fn owners_of(&self, items: &[PlannedItem]) -> Vec<Owner> {
+        let roots: BTreeSet<PathBuf> = items.iter().map(|i| i.approved_root.clone()).collect();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        self.owner_cache.get_or_compute(roots.clone(), || {
+            let (_, owners) = self.targets_with_owners();
+            owners
+                .into_iter()
+                .filter(|(root, _)| roots.contains(root))
+                .map(|(_, keys)| (self.owner_name(&keys[0]), keys))
+                .collect()
+        })
     }
 
     fn app_cache_targets(&self, out: &mut Vec<ScanTarget>) {
@@ -334,6 +401,19 @@ fn temp_targets(tmp: &Path, out: &mut Vec<ScanTarget>) {
     }
 }
 
+/// The app a cache target belongs to: the last segment of its context for
+/// application and updater caches (`Google/GoogleUpdater` → `GoogleUpdater`).
+fn cache_owner(target: &ScanTarget) -> Option<&str> {
+    if !matches!(target.category.as_str(), APP_CACHES | UPDATER_CACHES) {
+        return None;
+    }
+    target
+        .context
+        .as_deref()
+        .and_then(|c| c.rsplit('/').next())
+        .filter(|o| !o.is_empty())
+}
+
 /// Raises caches of running apps to `Review`.
 pub struct JunkClassifier {
     running: RunningApps,
@@ -341,18 +421,13 @@ pub struct JunkClassifier {
 
 impl Classifier for JunkClassifier {
     fn classify(&self, _path: &Path, _is_symlink: bool, target: &ScanTarget) -> Classification {
-        if matches!(target.category.as_str(), APP_CACHES | UPDATER_CACHES) {
-            let owner = target
-                .context
-                .as_deref()
-                .and_then(|c| c.rsplit('/').next())
-                .unwrap_or_default();
-            if let Some(app) = self.running.owner_running(owner) {
-                return Classification::new(
-                    SafetyClass::Review,
-                    format!("owning app appears to be running ({app})"),
-                );
-            }
+        if let Some(owner) = cache_owner(target)
+            && let Some(app) = self.running.owner_running(owner)
+        {
+            return Classification::new(
+                SafetyClass::Review,
+                format!("owning app appears to be running ({app})"),
+            );
         }
         Classification::new(SafetyClass::Safe, None)
     }
@@ -365,6 +440,8 @@ impl CleanupModule for JunkModule {
 
     fn refresh(&mut self) {
         self.temp_dir = user_temp_dir();
+        self.apps = AppIndex::installed(&self.home);
+        self.owner_cache.clear();
     }
 
     fn is_available(&self) -> bool {
@@ -409,13 +486,26 @@ impl CleanupModule for JunkModule {
     fn active_warning(&self) -> Option<String> {
         None
     }
+
+    /// Names the running apps that own the planned caches. Fails open: when
+    /// the process list cannot be read, no warning is raised. This is a
+    /// point-in-time check; an app can still start between it and the move,
+    /// which is why every file is re-validated before it is removed.
+    fn active_warning_for(&self, items: &[PlannedItem]) -> Option<String> {
+        let owners = self.owners_of(items);
+        if owners.is_empty() {
+            return None;
+        }
+        running_warning(&RunningApps::snapshot(), &owners)
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use rustclean_core::{Progress, ScanReport, Scanner};
+    use rustclean_core::{CleanupPlan, Progress, RemovalMethod, ScanReport, Scanner};
     use rustclean_safety::ProtectionRules;
+    use std::collections::HashSet;
     use std::fs::File;
     use std::time::SystemTime;
 
@@ -558,6 +648,128 @@ mod tests {
         );
     }
 
+    /// The plan items for the scanned files whose path ends with a suffix.
+    fn plan_of(r: &ScanReport, suffixes: &[&str]) -> Vec<PlannedItem> {
+        let picked = r
+            .candidates
+            .iter()
+            .filter(|c| suffixes.iter().any(|s| c.path.ends_with(s)));
+        let plan = CleanupPlan::from_selection(picked, RemovalMethod::Trash, false);
+        assert_eq!(plan.items().len(), suffixes.len(), "{suffixes:?}");
+        plan.items().to_vec()
+    }
+
+    fn warning(f: &Fixture, items: &[PlannedItem], running: RunningApps) -> Option<String> {
+        let m = JunkModule::with_temp_dir(f.home.clone(), Some(f.temp.clone()));
+        let owners = m.owners_of(items);
+        running_warning(&running, &owners)
+    }
+
+    #[test]
+    fn every_planned_root_is_a_rebuilt_target_root() {
+        let f = fixture();
+        let r = scan(&f, RunningApps::default());
+        let plan = CleanupPlan::from_selection(
+            r.candidates.iter().filter(|c| c.class.is_selectable()),
+            RemovalMethod::Trash,
+            false,
+        );
+        assert!(!plan.items().is_empty());
+        let m = JunkModule::with_temp_dir(f.home.clone(), Some(f.temp.clone()));
+        let (targets, owners) = m.targets_with_owners();
+        let roots: HashSet<&Path> = targets.iter().map(|t| t.root.as_path()).collect();
+        for item in plan.items() {
+            assert!(roots.contains(item.approved_root.as_path()), "{item:?}");
+        }
+        assert!(owners.contains_key(&f.home.join("Library/Caches/com.microsoft.VSCode")));
+    }
+
+    #[test]
+    fn running_owner_of_a_planned_cache_is_named_once() {
+        let f = fixture();
+        let r = scan(&f, RunningApps::default());
+        // The app and its updater cache are one owner.
+        let items = plan_of(
+            &r,
+            &[
+                "com.microsoft.VSCode/blob",
+                "com.microsoft.VSCode.ShipIt/update.zip",
+            ],
+        );
+        let running = RunningApps::from_parts(&["com.microsoft.VSCode"], &[]);
+        let w = warning(&f, &items, running).expect("owner is running");
+        assert!(w.starts_with("com.microsoft.VSCode is running."), "{w}");
+        // Other apps running: no warning.
+        let other = RunningApps::from_parts(&["com.example.other"], &["finder"]);
+        assert_eq!(warning(&f, &items, other), None);
+    }
+
+    #[test]
+    fn owners_are_named_by_installed_app_else_by_stripped_key() {
+        let f = fixture();
+        let r = scan(&f, RunningApps::default());
+        let items = plan_of(
+            &r,
+            &[
+                "com.microsoft.VSCode/blob",
+                "com.microsoft.VSCode.ShipIt/update.zip",
+                "com.postmanlabs.mac/blob",
+            ],
+        );
+        let m = JunkModule::with_temp_dir(f.home.clone(), Some(f.temp.clone())).with_apps(
+            AppIndex::from_pairs(&[("Visual Studio Code", "com.microsoft.VSCode")]),
+        );
+        let running =
+            RunningApps::from_parts(&["com.microsoft.VSCode", "com.postmanlabs.mac"], &[]);
+        let w = running_warning(&running, &m.owners_of(&items)).unwrap();
+        assert!(
+            w.starts_with("com.postmanlabs.mac and Visual Studio Code are running."),
+            "{w}"
+        );
+        assert_eq!(
+            m.owner_name("com.microsoft.VSCode.ShipIt"),
+            "Visual Studio Code"
+        );
+        assert_eq!(m.owner_name("foo-updater"), "foo");
+    }
+
+    #[test]
+    fn owners_are_found_once_per_plan() {
+        use std::sync::atomic::Ordering;
+        let f = fixture();
+        let r = scan(&f, RunningApps::default());
+        let m = JunkModule::with_temp_dir(f.home.clone(), Some(f.temp.clone()));
+        let items = plan_of(&r, &["com.microsoft.VSCode/blob"]);
+        let first = m.owners_of(&items);
+        assert_eq!(m.owners_of(&items), first);
+        assert_eq!(m.owner_cache.computed.load(Ordering::Relaxed), 1);
+        let other = plan_of(&r, &["com.postmanlabs.mac/blob"]);
+        m.owners_of(&other);
+        assert_eq!(m.owner_cache.computed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unrelated_selection_and_empty_snapshot_raise_no_warning() {
+        let f = fixture();
+        let r = scan(&f, RunningApps::default());
+        let running = RunningApps::from_parts(&["com.microsoft.VSCode"], &[]);
+        // Postman is not running, and logs, installers and temp files have
+        // no owner at all.
+        let items = plan_of(
+            &r,
+            &[
+                "com.postmanlabs.mac/blob",
+                "App/old.log",
+                "Downloads/Setup.dmg",
+                "work/x",
+            ],
+        );
+        assert_eq!(warning(&f, &items, running.clone()), None);
+        let vscode = plan_of(&r, &["com.microsoft.VSCode/blob"]);
+        assert_eq!(warning(&f, &vscode, RunningApps::default()), None);
+        assert_eq!(warning(&f, &[], running), None);
+    }
+
     #[test]
     fn name_helpers() {
         assert!(is_reverse_dns("com.postmanlabs.mac"));
@@ -578,6 +790,43 @@ mod tests {
             t.to_string_lossy().contains("/var/folders/"),
             "{}",
             t.display()
+        );
+    }
+
+    #[test]
+    fn rule_6_guard_protects_data_and_credential_files_in_junk() {
+        let f = fixture();
+        let c = f.home.join("Library/Caches/com.postmanlabs.mac");
+        let guarded = ["x.sqlite", "store.db", "disk.vmdk", "id_rsa", "logins.json"];
+        for g in guarded {
+            write(&c.join(g));
+        }
+        write(&f.home.join("Library/Logs/App/credentials.log"));
+        age(&f.home.join("Library/Logs/App/credentials.log"), 30);
+        write(&f.temp.join("work/proj/.git/objects/a"));
+        age(&f.temp.join("work/proj/.git/objects/a"), 10);
+        let r = scan(&f, RunningApps::default());
+        for g in guarded
+            .iter()
+            .chain(["credentials.log", "proj/.git/objects/a"].iter())
+        {
+            let c = r
+                .candidates
+                .iter()
+                .find(|c| c.path.ends_with(g))
+                .unwrap_or_else(|| panic!("{g} missing"));
+            assert_eq!(c.class, SafetyClass::Protected, "{g}");
+            assert!(c.reason.is_some(), "{g}");
+        }
+        let plan = CleanupPlan::from_selection(r.candidates.iter(), RemovalMethod::Trash, true);
+        for g in guarded {
+            assert!(!plan.items().iter().any(|i| i.path.ends_with(g)), "{g}");
+        }
+        // The neighbouring cache file is still selectable.
+        assert!(
+            plan.items()
+                .iter()
+                .any(|i| i.path.ends_with("com.postmanlabs.mac/blob"))
         );
     }
 }

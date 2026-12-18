@@ -8,7 +8,7 @@ use egui::{RichText, Ui};
 
 use crate::app::Loaded;
 use crate::navigation::Page;
-use crate::scan_page::{ClassTallies, ScanPage};
+use crate::scan_page::{ClassTallies, ScanPage, Tally};
 use crate::theme::{self, palette, size, space};
 use crate::widgets::{self, Tone, format_bytes};
 
@@ -102,6 +102,59 @@ fn file_module(title: &'static str, page: Page, looks_at: &'static str, tool: &S
     }
 }
 
+/// One row for every detected browser, so a second browser is not a second
+/// row and the figures add up.
+fn browser_module(state: &Loaded) -> Module {
+    let mut m = file_module(
+        "Browser (Chrome)",
+        Page::BrowserCleaner,
+        "Chrome caches; bookmarks, passwords and history are protected",
+        &state.browser,
+    );
+    if state.more_browsers.is_empty() {
+        return m;
+    }
+    m.title = "Browsers";
+    m.looks_at = "Browser caches; bookmarks, passwords and history are protected";
+    for p in &state.more_browsers {
+        let other = file_module("", Page::BrowserCleaner, "", p);
+        m.progress = match (m.progress, other.progress) {
+            (Some(a), Some(b)) => Some((a.0 + b.0, a.1 + b.1)),
+            (a, b) => a.or(b),
+        };
+        m.found = match (m.found, other.found) {
+            (Some(a), Some(b)) => Some(sum_tallies(a, b)),
+            (a, b) => a.or(b),
+        };
+        // A scan still running or a failure beats a finished one.
+        m.state = merge_state(m.state, other.state);
+    }
+    m
+}
+
+fn sum_tallies(a: ClassTallies, b: ClassTallies) -> ClassTallies {
+    let add = |x: Tally, y: Tally| Tally {
+        files: x.files + y.files,
+        bytes: x.bytes + y.bytes,
+    };
+    ClassTallies {
+        safe: add(a.safe, b.safe),
+        review: add(a.review, b.review),
+        unknown: add(a.unknown, b.unknown),
+        protected: add(a.protected, b.protected),
+    }
+}
+
+fn merge_state(a: ModuleState, b: ModuleState) -> ModuleState {
+    use ModuleState::*;
+    for s in [Running, Failed, Cancelled, NotScanned, Done] {
+        if a == s || b == s {
+            return s;
+        }
+    }
+    a
+}
+
 fn docker_module(state: &Loaded) -> Module {
     let docker = &state.docker;
     let found = docker.summary();
@@ -142,12 +195,7 @@ pub fn modules(state: &Loaded) -> Vec<Module> {
             "Cache folders inside app data",
             &state.app_caches,
         ),
-        file_module(
-            "Browser (Chrome)",
-            Page::BrowserCleaner,
-            "Chrome caches; bookmarks, passwords and history are protected",
-            &state.browser,
-        ),
+        browser_module(state),
         file_module(
             "Developer caches",
             Page::DeveloperCleaner,
@@ -565,6 +613,27 @@ fn security_overview(ui: &mut Ui, state: &Loaded) -> Option<Page> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn browser_rows_add_up_into_one_row() {
+        let mut a = ClassTallies::default();
+        a.safe.add(10);
+        a.review.add(5);
+        let mut b = ClassTallies::default();
+        b.review.add(7);
+        let sum = sum_tallies(a, b);
+        assert_eq!((sum.safe.files, sum.safe.bytes), (1, 10));
+        assert_eq!((sum.review.files, sum.review.bytes), (2, 12));
+        // A browser still scanning keeps the row "Running".
+        assert_eq!(
+            merge_state(ModuleState::Done, ModuleState::Running),
+            ModuleState::Running
+        );
+        assert_eq!(
+            merge_state(ModuleState::Done, ModuleState::Done),
+            ModuleState::Done
+        );
+    }
     use crate::app::RustCleanApp;
     use crate::prefs::{self, MotionPref, Preferences};
     use egui_kittest::Harness;

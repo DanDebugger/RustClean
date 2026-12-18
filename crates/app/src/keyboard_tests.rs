@@ -50,6 +50,11 @@ fn shows(h: &Harness<'_, RustCleanApp>, label: &str) -> bool {
     h.query_all_by_label_contains(label).next().is_some()
 }
 
+/// Whether a button with exactly this label is enabled.
+fn enabled(h: &Harness<'_, RustCleanApp>, label: &str) -> bool {
+    !h.get_by_label(label).accesskit_node().is_disabled()
+}
+
 /// Scans the fixture home so the Junk Cleaner has files to select.
 fn scan_junk(h: &mut Harness<'_, RustCleanApp>) {
     let ctx = h.ctx.clone();
@@ -263,7 +268,9 @@ fn escape_does_nothing_when_there_is_no_selection_mode() {
 
 /// Enter and Space on a dialog that has just opened must not run its
 /// destructive button. The dialogs are the Docker removal, the quarantine
-/// purge and quitting an app.
+/// purge and quitting an app. Every acknowledgement is ticked first, so the
+/// destructive button is enabled: a disabled button would pass this test
+/// even if it had the focus.
 #[test]
 fn enter_or_space_on_a_fresh_dialog_never_confirms_it() {
     let (_tmp, home) = fake_home();
@@ -274,7 +281,12 @@ fn enter_or_space_on_a_fresh_dialog_never_confirms_it() {
         loaded(&mut h).docker.set_report_for_test(docker_fixture());
         h.state_mut().page = Page::Docker;
         loaded(&mut h).docker.open_confirm_for_test();
+        loaded(&mut h).docker.ack_confirm_for_test();
         settle(&mut h);
+        assert!(
+            enabled(&h, "Remove permanently"),
+            "the acknowledgements did not enable Remove permanently"
+        );
         assert!(
             shows(&h, "Remove permanently"),
             "Remove permanently dialog is not open"
@@ -334,6 +346,51 @@ fn enter_or_space_on_a_fresh_dialog_never_confirms_it() {
         assert!(shows(&h, "Quit app"), "Quit app dialog is not open");
         loaded(&mut h).memory.confirm_quit_for_test(false);
         settle(&mut h);
+    }
+}
+
+/// The cleanup confirmation ("Move N files to Trash" / "Quarantine N
+/// files"), with its Review acknowledgement and a live "is running" warning
+/// both ticked: Enter and Space must neither clean nor simulate.
+#[test]
+fn enter_or_space_on_a_fresh_cleanup_confirmation_never_cleans() {
+    let (_tmp, home) = fake_home();
+    prefs_for(&home, |_| {});
+    let mut h = app(&home, (1280.0, 860.0));
+    scan_junk(&mut h);
+    for warning in [None, Some("Fixture App is running. Quit it first.")] {
+        for key in [Key::Enter, Key::Space] {
+            assert!(
+                loaded(&mut h).junk.acked_confirm_for_test(warning),
+                "the fixture has nothing to clean"
+            );
+            settle(&mut h);
+            if warning.is_some() {
+                assert!(shows(&h, "Clean anyway"), "the warning is not shown");
+            }
+            let clean = loaded(&mut h).junk.confirm_label_for_test().unwrap();
+            assert!(enabled(&h, &clean), "{clean} is not enabled");
+            h.key_press(key);
+            settle(&mut h);
+            h.key_press(key);
+            settle(&mut h);
+            assert_eq!(
+                loaded(&mut h).junk.confirm_label_for_test().as_deref(),
+                Some(clean.as_str()),
+                "{key:?} closed or changed the confirmation (warning: {warning:?})"
+            );
+            // The warning must still be up, or the keys were pressed on a
+            // dialog that no longer needed "Clean anyway".
+            if warning.is_some() {
+                assert!(shows(&h, "Clean anyway"), "the warning went away");
+            }
+            assert!(
+                !loaded(&mut h).junk.is_busy(),
+                "{key:?} started a cleanup (warning: {warning:?})"
+            );
+            loaded(&mut h).junk.close_confirm_for_test();
+            settle(&mut h);
+        }
     }
 }
 

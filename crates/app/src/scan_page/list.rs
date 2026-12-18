@@ -1,8 +1,8 @@
 //! The file list (table or stacked cards) and the selection action bar.
 
 use super::*;
-use views::Row;
 use views::rows::GroupRow;
+use views::{Row, Tag};
 
 const SIZE_W: f32 = 80.0;
 const MODIFIED_W: f32 = 84.0;
@@ -13,6 +13,20 @@ const SECTION_H: f32 = 26.0;
 const TIGHT_BAR_W: f32 = 760.0;
 /// Wider, for "Kept: oldest copy".
 const COPIES_STATUS_W: f32 = 148.0;
+
+/// What an App Leftovers row's "Clear cache…" button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheEntry {
+    Ready,
+    /// Shown disabled, with this tooltip.
+    Unavailable(&'static str),
+}
+
+/// The tag of folders found only by the app's name.
+const BY_NAME: Tag = Tag {
+    text: "Matched by name only",
+    kept: false,
+};
 
 /// The optional columns. As the table narrows, "modified" goes first, then
 /// "status", so the name keeps at least about 220 points.
@@ -40,6 +54,15 @@ impl ScanPage {
         // Filled first, so group rows can borrow the counts.
         self.selection();
         let Some(report) = &self.report else { return };
+        if self.visible.is_empty() && self.app_scope.is_some() {
+            widgets::empty_state(
+                ui,
+                egui_phosphor::regular::CHECK_CIRCLE,
+                "No cache found for this app",
+                "The scan found nothing to clean in this app's cache folders.",
+            );
+            return;
+        }
         if self.visible.is_empty() {
             widgets::empty_state(
                 ui,
@@ -53,6 +76,7 @@ impl ScanPage {
             return;
         }
         let p = palette(ui);
+        let cache_entry = self.cache_entry;
         let view = self.module_view;
         let by = view.group_by.as_ref();
         let arranged = &self.arranged;
@@ -66,8 +90,17 @@ impl ScanPage {
                     info: &grouping.groups[shown.group],
                     shown,
                     selected: per_group.get(n).copied().unwrap_or(0),
+                    cache: cache_entry.as_ref(),
                 }
             })
+        };
+        let scope = self.app_scope.as_ref();
+        let tag_of = |c: &rustclean_core::Candidate| {
+            if scope.is_some_and(|s| s.is_by_name(&c.target_root)) {
+                Some(BY_NAME)
+            } else {
+                (view.tag)(c)
+            }
         };
         let any_closed = arranged.groups.iter().any(|g| !g.open);
         let selected = &mut self.selected;
@@ -82,6 +115,7 @@ impl ScanPage {
         let mut new_sort = None;
         let mut flip = None;
         let mut toggle = None;
+        let mut cache_click = None;
         let mut open_all = None;
         // A grouped list draws its flattened rows; a flat one, its files.
         let count = if by.is_some() {
@@ -125,7 +159,11 @@ impl ScanPage {
                                     }
                                     Row::Group(n) => {
                                         let Some(g) = group_row(n) else { continue };
-                                        let (resp, changed) = g.card(ui, select_mode, row_h);
+                                        let (resp, changed, cache) =
+                                            g.card(ui, select_mode, row_h);
+                                        if cache {
+                                            cache_click = Some(n);
+                                        }
                                         if let Some(on) = changed {
                                             toggle = Some((n, on));
                                         }
@@ -135,7 +173,7 @@ impl ScanPage {
                                     }
                                     Row::File(idx) => {
                                         let c = &report.candidates[idx];
-                                        let tag = (view.tag)(c);
+                                        let tag = tag_of(c);
                                         let resp = widgets::file_card(
                                             ui,
                                             select_mode.then_some(&mut selected[idx]),
@@ -277,7 +315,24 @@ impl ScanPage {
                                                 None,
                                                 None,
                                             ));
-                                            g.name(ui, !columns.status)
+                                            if g.cache.is_some() {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if g.clear_cache(ui) {
+                                                            cache_click = Some(n);
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| g.name(ui, !columns.status),
+                                                        );
+                                                    },
+                                                );
+                                            } else {
+                                                g.name(ui, !columns.status)
+                                            }
                                         });
                                         row.col(|ui| {
                                             ui.label(RichText::new(format_bytes(g.bytes())).strong());
@@ -298,7 +353,7 @@ impl ScanPage {
                                     }
                                 };
                                 let c = &report.candidates[idx];
-                                let tag = (view.tag)(c);
+                                let tag = tag_of(c);
                                 let kept = tag.as_ref().is_some_and(|t| t.kept);
                                 row.set_selected(detail == Some(idx));
                                 row.col(|ui| {
@@ -418,6 +473,13 @@ impl ScanPage {
         if let Some((n, on)) = toggle {
             self.toggle_group(n, on);
         }
+        if let Some(n) = cache_click {
+            self.cache_request = self
+                .arranged
+                .groups
+                .get(n)
+                .map(|g| self.grouping.groups[g.group].title.clone());
+        }
         if let Some(n) = flip {
             self.flip_group(n);
         }
@@ -477,8 +539,9 @@ impl ScanPage {
                 ));
         });
         if select_safe && let Some(r) = &self.report {
+            let scope = self.app_scope.as_ref();
             for (c, s) in r.candidates.iter().zip(self.selected.iter_mut()) {
-                if c.class == SafetyClass::Safe {
+                if c.class == SafetyClass::Safe && scope.is_none_or(|sc| sc.shows(&c.target_root)) {
                     *s = true;
                 }
             }

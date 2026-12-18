@@ -1,4 +1,5 @@
-//! Browser Cleaner (Google Chrome): profile, then cache category.
+//! Browser Cleaner (Chrome and the other browsers in the table): profile,
+//! then cache category.
 
 use std::path::Path;
 
@@ -7,8 +8,8 @@ use rustclean_core::Candidate;
 
 use super::{GroupBy, Heading, ModuleView, PLAIN, Place};
 
-/// What Chrome's classifier protects, in plain words. A test checks each
-/// against the real rules.
+/// What the browser classifier protects (for every browser), in plain words.
+/// A test checks each against the real rules.
 pub(super) const NEVER_REMOVED: &str = "Never removed: bookmarks, saved passwords, history, cookies, extensions, preferences, open sessions, site storage, sync data and autofill data.";
 
 pub(super) const VIEW: ModuleView = ModuleView {

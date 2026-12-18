@@ -372,6 +372,46 @@ fn what_the_browser_view_calls_never_removed_really_is_protected() {
     }
 }
 
+/// The same "never removed" claims hold for every browser in the table, not
+/// only Chrome, and every browser page uses the browser view.
+#[test]
+fn what_the_browser_view_calls_never_removed_is_protected_for_every_browser() {
+    let user_data = PathBuf::from("/h/browser-data");
+    let cache = PathBuf::from("/h/browser-cache");
+    for spec in rustclean_browser::SPECS {
+        assert_eq!(
+            super::for_page(spec.id).about,
+            browser::VIEW.about,
+            "{}: uses the browser view",
+            spec.id
+        );
+        let classifier =
+            rustclean_browser::BrowserClassifier::new(spec, user_data.clone(), cache.clone());
+        let target = ScanTarget::new("HTTP cache", user_data.clone(), SafetyClass::Safe);
+        for name in [
+            "Bookmarks",
+            "Login Data",
+            "History",
+            "Cookies",
+            "Extensions",
+            "Preferences",
+            "Sessions",
+            "Local Storage",
+            "IndexedDB",
+            "Sync Data",
+            "Web Data",
+        ] {
+            let path = user_data.join("Default/Cache").join(name);
+            assert_eq!(
+                classifier.classify(&path, false, &target).class,
+                SafetyClass::Protected,
+                "{}: {name}",
+                spec.id
+            );
+        }
+    }
+}
+
 /// (category, [macOS, Linux, Windows]) for every location the developer
 /// module declares, read from its source: its per-platform list is private.
 fn developer_locations() -> Vec<(String, [bool; 3])> {
@@ -830,4 +870,189 @@ fn tapping_a_card_checkbox_selects_and_does_not_open_details() {
     h.get_by_label("a").click();
     settle(&mut h);
     assert_eq!(h.state().detail, Some(0));
+}
+
+/// Edge and Brave next to Chrome, in a fake macOS home: one page each, with
+/// their own selection and their own warning.
+#[cfg(target_os = "macos")]
+mod more_browsers {
+    use std::fs;
+    use std::process::{Child, Command, Stdio};
+
+    use super::*;
+    use crate::app::{Loaded, RustCleanApp};
+    use crate::prefs::{self, MotionPref, Preferences};
+
+    struct Fake(Child, #[allow(dead_code)] tempfile::TempDir);
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process named `name` (a re-signed copy of `sleep`).
+    fn spawn_named(name: &str) -> Option<Fake> {
+        let dir = tempfile::tempdir().ok()?;
+        let exe = dir.path().join(name);
+        fs::copy("/bin/sleep", &exe).ok()?;
+        let ok = Command::new("codesign")
+            .args(["--force", "-s", "-"])
+            .arg(&exe)
+            .stderr(Stdio::null())
+            .status()
+            .ok()?
+            .success();
+        let child = ok
+            .then(|| {
+                Command::new(&exe)
+                    .arg("60")
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+            .flatten()?;
+        std::thread::sleep(Duration::from_millis(300));
+        Some(Fake(child, dir))
+    }
+
+    fn app_with_two_extra_browsers() -> (tempfile::TempDir, Harness<'static, RustCleanApp>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(tmp.path()).unwrap();
+        let caches = home.join("Library/Caches");
+        for (dir, files) in [
+            ("Microsoft Edge/Default/Cache/Cache_Data", 3),
+            ("BraveSoftware/Brave-Browser/Default/Cache/Cache_Data", 1),
+        ] {
+            for i in 0..files {
+                let f = caches.join(dir).join(format!("f_{i}"));
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(f, b"cached bytes").unwrap();
+            }
+        }
+        for d in ["Microsoft Edge", "BraveSoftware/Brave-Browser"] {
+            fs::create_dir_all(
+                home.join("Library/Application Support")
+                    .join(d)
+                    .join("Default"),
+            )
+            .unwrap();
+        }
+        let mut preferences = Preferences::everything();
+        preferences.motion = MotionPref::Off;
+        prefs::save(&home, &preferences).unwrap();
+        let mut h = Harness::builder()
+            .with_size([1280.0, 860.0])
+            .build_eframe(move |cc| RustCleanApp::with_home(cc, Some(home.clone())));
+        for _ in 0..6 {
+            h.step();
+        }
+        (tmp, h)
+    }
+
+    fn loaded<'a>(h: &'a mut Harness<'_, RustCleanApp>) -> &'a mut Loaded {
+        h.state_mut().state.as_mut().unwrap()
+    }
+
+    fn scan(p: &mut ScanPage) {
+        let ctx = egui::Context::default();
+        p.start_scan(&ctx);
+        let start = std::time::Instant::now();
+        while p.is_busy() {
+            p.poll_jobs();
+            assert!(start.elapsed() < Duration::from_secs(30), "scan hung");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn each_browser_page_keeps_its_own_selection_and_nothing_is_safe() {
+        let (_tmp, mut h) = app_with_two_extra_browsers();
+        let s = loaded(&mut h);
+        let ids: Vec<_> = s.more_browsers.iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["edge", "brave"]);
+        for p in &mut s.more_browsers {
+            scan(p);
+            let r = p.report.as_ref().expect("scanned");
+            assert!(!r.candidates.is_empty(), "{}", p.id);
+            for c in &r.candidates {
+                assert!(c.class >= SafetyClass::Review, "{}: {:?}", p.id, c.path);
+            }
+        }
+        // "Select shown Safe" style selection finds nothing to pick.
+        s.more_browsers[0].select_for_test(10);
+        assert!(s.more_browsers[0].selected.iter().all(|x| !x));
+
+        // Chip switching changes which page is current, not any selection.
+        s.browser_tab = 1;
+        assert!(s.more_browsers[0].acked_confirm_for_test(None));
+        s.browser_tab = 2;
+        assert!(s.more_browsers[1].selected.iter().all(|x| !x));
+        assert!(s.more_browsers[1].confirm_label_for_test().is_none());
+        assert_eq!(
+            s.more_browsers[0].confirm_label_for_test().unwrap(),
+            format!("Move 3 files to {}", crate::widgets::trash_name())
+        );
+        assert!(s.more_browsers[1].acked_confirm_for_test(None));
+        assert_eq!(
+            s.more_browsers[1].confirm_label_for_test().unwrap(),
+            format!("Move 1 file to {}", crate::widgets::trash_name())
+        );
+        assert_eq!(
+            s.more_browsers[0].selected.iter().filter(|x| **x).count(),
+            3,
+            "Edge selection unchanged by Brave"
+        );
+        assert!(s.browser.selected.iter().all(|x| !x), "Chrome untouched");
+        assert!(std::ptr::eq(s.current_browser(), &s.more_browsers[1]));
+    }
+
+    #[test]
+    fn the_running_warning_names_only_that_pages_browser() {
+        let (_tmp, mut h) = app_with_two_extra_browsers();
+        let Some(_edge) = spawn_named("Microsoft Edge") else {
+            panic!("cannot start a fake Edge process in this environment");
+        };
+        let s = loaded(&mut h);
+        for p in &mut s.more_browsers {
+            scan(p);
+            p.select_for_test(0);
+        }
+        // Review files are selected by the acked helper.
+        assert!(s.more_browsers[0].acked_confirm_for_test(None));
+        assert!(s.more_browsers[1].acked_confirm_for_test(None));
+        // The confirmation re-reads the warning from the page's own module.
+        let edge = s.more_browsers[0].module.active_warning();
+        let brave = s.more_browsers[1].module.active_warning();
+        let edge = edge.expect("Edge is running");
+        assert!(edge.starts_with("Microsoft Edge is running."), "{edge}");
+        assert!(edge.contains("Quit Edge for best results."), "{edge}");
+        assert!(brave.is_none(), "Brave is not running: {brave:?}");
+        assert_eq!(
+            s.more_browsers[0].active_warning.as_deref(),
+            Some(edge.as_str())
+        );
+        assert_eq!(s.more_browsers[1].active_warning, None);
+    }
+
+    /// The command palette's "scan" for the Browser Cleaner must scan the
+    /// browser the page is showing, or the page shows stale/empty results.
+    #[test]
+    fn palette_scan_covers_the_browser_the_page_shows() {
+        let (_tmp, mut h) = app_with_two_extra_browsers();
+        let ctx = egui::Context::default();
+        let s = loaded(&mut h);
+        s.browser_tab = 1;
+        let mut page = crate::navigation::Page::Dashboard;
+        crate::palette::apply(
+            crate::palette::Action::ScanPage(crate::navigation::Page::BrowserCleaner),
+            &mut page,
+            s,
+            &ctx,
+        );
+        assert!(
+            s.more_browsers[0].is_busy() || s.more_browsers[0].report.is_some(),
+            "palette scan did not start the Edge page that is on screen"
+        );
+    }
 }

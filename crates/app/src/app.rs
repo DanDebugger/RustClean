@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{RichText, Ui};
 use rustclean_apps::LeftoversModule;
-use rustclean_browser::ChromeModule;
+use rustclean_browser::spec::CHROME;
+use rustclean_browser::{BrowserModule, detected_modules};
 use rustclean_duplicates::DuplicatesModule;
-use rustclean_junk::{AppCachesModule, DeveloperModule, JunkModule};
+use rustclean_junk::app_caches::AppIndex;
+use rustclean_junk::{AppCachesModule, AppKey, DeveloperModule, JunkModule};
 use rustclean_safety::{ProtectionRules, app_data_dir, app_log_dir, home_dir};
 use rustclean_storage::LargeFilesModule;
 
 use crate::activity::RecentActivity;
+use crate::backup_page::BackupPage;
 use crate::dashboard::{self, DiskInfo};
 use crate::docker_page::DockerPage;
 use crate::history_page::HistoryPage;
@@ -21,7 +24,7 @@ use crate::navigation::Page;
 use crate::palette::{self, Palette};
 use crate::prefs::{self, Preferences};
 use crate::quarantine_page::QuarantinePage;
-use crate::scan_page::ScanPage;
+use crate::scan_page::{AppCacheScope, CacheEntry, ScanPage};
 use crate::security::SecurityPage;
 use crate::storage_page::StoragePage;
 use crate::widgets::format_bytes;
@@ -44,7 +47,17 @@ pub struct Loaded {
     disk_read_at: std::time::Instant,
     pub junk: ScanPage,
     pub app_caches: ScanPage,
+    /// Google Chrome (always present, so the page keeps working when it is
+    /// not installed).
     pub browser: ScanPage,
+    /// Every other detected browser (Edge, Brave, ...), one page each, all
+    /// shown on the Browser Cleaner page.
+    pub more_browsers: Vec<ScanPage>,
+    /// Which browser the Browser Cleaner page shows: 0 is Chrome, `n` is
+    /// `more_browsers[n - 1]`.
+    pub browser_tab: usize,
+    /// Tab labels: Chrome, then each of `more_browsers`.
+    browser_names: Vec<&'static str>,
     pub developer: ScanPage,
     pub docker: DockerPage,
     pub security: SecurityPage,
@@ -62,6 +75,7 @@ pub struct Loaded {
     pub show_new_banner: bool,
     pub system_reduce_motion: bool,
     pub quarantine: QuarantinePage,
+    pub backup: BackupPage,
     pub history: HistoryPage,
     /// Session activity feed (time, text).
     pub activity: Vec<(std::time::SystemTime, String)>,
@@ -108,10 +122,26 @@ impl Loaded {
         let page = |id, module: Box<dyn rustclean_core::CleanupModule>| {
             ScanPage::new(id, module, home.clone(), rules.clone())
         };
+        let other_browsers: Vec<BrowserModule> = detected_modules(&home)
+            .into_iter()
+            .filter(|m| m.spec().id != CHROME.id)
+            .collect();
+        let browser_names: Vec<&'static str> = std::iter::once(CHROME.short)
+            .chain(other_browsers.iter().map(|m| m.spec().short))
+            .collect();
         Self {
             junk: page("junk", Box::new(JunkModule::new(home.clone()))),
             app_caches: page("appcache", Box::new(AppCachesModule::new(home.clone()))),
-            browser: page("chrome", Box::new(ChromeModule::new(home.clone()))),
+            browser: page(
+                CHROME.id,
+                Box::new(BrowserModule::new(&CHROME, home.clone())),
+            ),
+            more_browsers: other_browsers
+                .into_iter()
+                .map(|m| page(m.spec().id, Box::new(m)))
+                .collect(),
+            browser_tab: 0,
+            browser_names,
             developer: page("developer", Box::new(DeveloperModule::new(home.clone()))),
             docker,
             security: SecurityPage::new(home.clone()),
@@ -127,6 +157,7 @@ impl Loaded {
             show_new_banner: existing_user,
             system_reduce_motion: crate::motion::system_reduce_motion(),
             quarantine: QuarantinePage::new(home.clone(), rules.clone()),
+            backup: BackupPage::new(home.clone()),
             history: HistoryPage::new(home.clone()),
             activity: Vec::new(),
             recent: RecentActivity::new(home.clone()),
@@ -137,8 +168,8 @@ impl Loaded {
         }
     }
 
-    pub fn file_pages(&self) -> [&ScanPage; 7] {
-        [
+    pub fn file_pages(&self) -> Vec<&ScanPage> {
+        let mut pages = vec![
             &self.junk,
             &self.app_caches,
             &self.browser,
@@ -146,7 +177,36 @@ impl Loaded {
             &self.large_files,
             &self.duplicates,
             &self.leftovers,
-        ]
+        ];
+        pages.extend(&self.more_browsers);
+        pages
+    }
+
+    /// The browser page the Browser Cleaner shows.
+    pub fn current_browser(&self) -> &ScanPage {
+        match self.browser_tab {
+            0 => &self.browser,
+            n => self.more_browsers.get(n - 1).unwrap_or(&self.browser),
+        }
+    }
+
+    pub fn current_browser_mut(&mut self) -> &mut ScanPage {
+        match self.browser_tab {
+            0 => &mut self.browser,
+            n => self
+                .more_browsers
+                .get_mut(n - 1)
+                .unwrap_or(&mut self.browser),
+        }
+    }
+
+    /// Reclaimable bytes over every browser; `None` until one has scanned.
+    pub fn browsers_reclaimable(&self) -> Option<u64> {
+        [&self.browser]
+            .into_iter()
+            .chain(&self.more_browsers)
+            .filter_map(|p| p.reclaimable())
+            .reduce(|a, b| a + b)
     }
 
     pub fn any_busy(&self) -> bool {
@@ -161,7 +221,7 @@ impl Loaded {
         match page {
             Page::JunkCleaner => self.junk.reclaimable().map(format_bytes),
             Page::AppCaches => self.app_caches.reclaimable().map(format_bytes),
-            Page::BrowserCleaner => self.browser.reclaimable().map(format_bytes),
+            Page::BrowserCleaner => self.browsers_reclaimable().map(format_bytes),
             Page::DeveloperCleaner => self.developer.reclaimable().map(format_bytes),
             Page::Docker => self.docker.reclaimable().map(format_bytes),
             Page::LargeFiles => self.large_files.reclaimable().map(format_bytes),
@@ -199,6 +259,9 @@ impl Loaded {
         }
         if self.prefs.visible(Page::BrowserCleaner) {
             self.browser.start_scan(ctx);
+            for b in &mut self.more_browsers {
+                b.start_scan(ctx);
+            }
         }
         if self.prefs.visible(Page::DeveloperCleaner) {
             self.developer.start_scan(ctx);
@@ -242,7 +305,7 @@ impl Loaded {
         Some(match page {
             Page::JunkCleaner => &self.junk,
             Page::AppCaches => &self.app_caches,
-            Page::BrowserCleaner => &self.browser,
+            Page::BrowserCleaner => self.current_browser(),
             Page::DeveloperCleaner => &self.developer,
             Page::LargeFiles => &self.large_files,
             Page::DuplicateFinder => &self.duplicates,
@@ -255,7 +318,7 @@ impl Loaded {
         Some(match page {
             Page::JunkCleaner => &mut self.junk,
             Page::AppCaches => &mut self.app_caches,
-            Page::BrowserCleaner => &mut self.browser,
+            Page::BrowserCleaner => self.current_browser_mut(),
             Page::DeveloperCleaner => &mut self.developer,
             Page::LargeFiles => &mut self.large_files,
             Page::DuplicateFinder => &mut self.duplicates,
@@ -275,7 +338,10 @@ impl Loaded {
             &mut self.large_files,
             &mut self.duplicates,
             &mut self.leftovers,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.more_browsers.iter_mut())
+        {
             p.poll_jobs();
             disk_changed |= std::mem::take(&mut p.disk_changed);
             if let Some(e) = p.take_event() {
@@ -285,6 +351,7 @@ impl Loaded {
         self.storage.poll_jobs();
         self.recent.poll_jobs();
         self.quarantine.poll_jobs();
+        self.backup.poll_jobs();
         self.history.poll_jobs();
         self.docker.poll_jobs(ctx);
         self.security.tick(ctx);
@@ -377,6 +444,11 @@ impl eframe::App for RustCleanApp {
                 return;
             };
             state.poll(ui.ctx());
+            // The per-app view belongs to the App Caches page: leaving it
+            // ends the scope, so coming back shows every app.
+            if self.page != Page::AppCaches && state.app_caches.is_scoped() {
+                state.app_caches.show_all_apps();
+            }
             if let Some(monitor) = &state.monitor {
                 let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
                 // Only the Memory page shows live readings; the Dashboard
@@ -420,7 +492,7 @@ impl eframe::App for RustCleanApp {
                     }
                 }
                 Page::Security => state.security.ui(ui),
-                Page::BackupSync => backup_ui(ui),
+                Page::Backup => state.backup.ui(ui),
                 Page::JunkCleaner
                 | Page::AppCaches
                 | Page::BrowserCleaner
@@ -428,10 +500,17 @@ impl eframe::App for RustCleanApp {
                 | Page::LargeFiles
                 | Page::DuplicateFinder
                 | Page::AppCleaner => {
+                    if self.page == Page::BrowserCleaner {
+                        browser_tabs(ui, state);
+                    }
+                    if self.page == Page::AppCleaner {
+                        let entry = clear_cache_entry(state);
+                        state.leftovers.set_cache_entry(Some(entry));
+                    }
                     let cleanup = match self.page {
                         Page::JunkCleaner => &mut state.junk,
                         Page::AppCaches => &mut state.app_caches,
-                        Page::BrowserCleaner => &mut state.browser,
+                        Page::BrowserCleaner => state.current_browser_mut(),
                         Page::DeveloperCleaner => &mut state.developer,
                         Page::LargeFiles => &mut state.large_files,
                         Page::DuplicateFinder => &mut state.duplicates,
@@ -440,8 +519,19 @@ impl eframe::App for RustCleanApp {
                     if let Some(go) = cleanup.ui(ui) {
                         self.page = go;
                     }
+                    if self.page == Page::AppCleaner
+                        && let Some(id) = state.leftovers.take_cache_request()
+                    {
+                        if open_app_caches(state, ui.ctx(), &id) {
+                            self.page = Page::AppCaches;
+                        } else {
+                            state.leftovers.report_problem(CACHE_HAND_OFF_FAILED);
+                        }
+                    }
                 }
                 Page::StorageAnalyzer => {
+                    let entry = clear_cache_entry(state);
+                    state.storage.set_cache_entry(Some(entry));
                     if let Some(go) = state.storage.ui(ui, state.disk, state.docker.reported_total_bytes()) {
                         if go == Page::LargeFiles
                             && let Some(scope) = state.storage.selected_scope.take() {
@@ -452,6 +542,7 @@ impl eframe::App for RustCleanApp {
                         }
                         self.page = go;
                     }
+                    storage_hand_off(state, ui.ctx(), &mut self.page);
                 },
                 Page::Settings => settings_page::ui(ui, state),
                 Page::Quarantine => state.quarantine.ui(ui),
@@ -502,6 +593,78 @@ fn sync_monitor(state: &mut Loaded, ctx: &egui::Context) {
     } else if !state.prefs.visible(Page::Memory) {
         state.monitor = None;
     }
+}
+
+/// Shown on App Leftovers when "Clear cache…" could not open App Caches.
+const CACHE_HAND_OFF_FAILED: &str =
+    "App Caches could not start. Open App Caches to see why, then try again.";
+
+/// What an App Leftovers row's "Clear cache…" may do now. It needs the App
+/// Caches page (shown with Junk Cleaner) and a page that is not mid-scan.
+fn clear_cache_entry(state: &Loaded) -> CacheEntry {
+    if !state.prefs.visible(Page::AppCaches) {
+        CacheEntry::Unavailable("Turn on Junk Cleaner in Settings")
+    } else if state.app_caches.is_busy() {
+        CacheEntry::Unavailable("App Caches is busy. Try again when it finishes.")
+    } else {
+        CacheEntry::Ready
+    }
+}
+
+/// Storage's "Clear cache…": opens App Caches for the chosen app, or says on
+/// the Storage page why it could not, leaving the page where it is.
+fn storage_hand_off(state: &mut Loaded, ctx: &egui::Context, page: &mut Page) {
+    let Some(id) = state.storage.take_cache_request() else {
+        return;
+    };
+    if open_app_caches(state, ctx, &id) {
+        *page = Page::AppCaches;
+    } else {
+        let why = hand_off_notice(clear_cache_entry(state));
+        state.storage.set_notice(why);
+    }
+}
+
+/// Why a hand-off to App Caches did not open it: the entry's own reason, or
+/// a plain line when the page was ready but its scan could not start.
+fn hand_off_notice(entry: CacheEntry) -> &'static str {
+    match entry {
+        CacheEntry::Unavailable(why) => why,
+        CacheEntry::Ready => "App Caches could not start a scan. Try again.",
+    }
+}
+
+/// The app for a bundle ID: the name the app reports about itself
+/// (`CFBundleName`, which is how the cache scan names its folders), or none
+/// when it is no longer installed. The label is what the user sees.
+fn app_for(bundle_id: &str, installed: &[rustclean_apps::InstalledApp]) -> (AppKey, String) {
+    let found = installed.iter().find(|a| {
+        a.bundle_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(bundle_id))
+    });
+    let name = found.map(|a| a.name.clone());
+    let label = name.clone().unwrap_or_else(|| bundle_id.to_string());
+    let key = AppKey {
+        name: name.unwrap_or_default(),
+        bundle_id: Some(bundle_id.to_string()),
+    };
+    (key, label)
+}
+
+/// Hand-off from App Leftovers: always a fresh App Caches scan (so the
+/// running-app check is current), limited to this app. Returns whether it
+/// started, i.e. whether to open the page.
+fn open_app_caches(state: &mut Loaded, ctx: &egui::Context, bundle_id: &str) -> bool {
+    if clear_cache_entry(state) != CacheEntry::Ready {
+        return false;
+    }
+    // One read of the installed apps names the app and indexes the owners.
+    let apps = rustclean_apps::installed_apps(&state.home);
+    let (key, label) = app_for(bundle_id, &apps);
+    let module = AppCachesModule::with_apps(state.home.clone(), AppIndex::from_installed(&apps));
+    let scope = AppCacheScope::new(label, module.roots_for(&key));
+    state.app_caches.start_scoped_scan(scope, ctx)
 }
 
 pub(crate) fn save_prefs(state: &Loaded) {
@@ -601,10 +764,20 @@ fn onboarding_ui(ui: &mut Ui, state: &mut Loaded, page: &mut Page) {
     });
 }
 
-/// Placeholder: the design (storage, sync target) is not decided yet, so the
-/// page deliberately promises nothing.
-fn backup_ui(ui: &mut Ui) {
-    widgets::page_header(ui, Some("Protection"), "Backup & Sync", Some("Coming soon"));
+/// Chips to pick the browser the Browser Cleaner shows. Nothing is drawn
+/// when Chrome is the only browser.
+fn browser_tabs(ui: &mut egui::Ui, state: &mut Loaded) {
+    if state.more_browsers.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in state.browser_names.iter().enumerate() {
+            if widgets::chip(ui, state.browser_tab == i, name).clicked() {
+                state.browser_tab = i;
+            }
+        }
+    });
+    ui.add_space(theme::space::S);
 }
 
 #[cfg(test)]
@@ -631,5 +804,120 @@ mod history_tests {
         std::fs::create_dir_all(app_log_dir(&home)).unwrap();
         std::fs::write(app_log_dir(&home).join("operations.jsonl"), b"").unwrap();
         assert!(has_cleanup_history(&home));
+    }
+}
+
+#[cfg(test)]
+mod clear_cache_tests {
+    use super::*;
+
+    fn loaded() -> (tempfile::TempDir, Loaded, egui::Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(dir.path()).unwrap();
+        let ctx = egui::Context::default();
+        let state = Loaded::new(home, &ctx);
+        (dir, state, ctx)
+    }
+
+    fn installed(name: &str, id: Option<&str>) -> rustclean_apps::InstalledApp {
+        rustclean_apps::InstalledApp {
+            name: name.into(),
+            bundle_id: id.map(str::to_string),
+            path: PathBuf::from("/Applications/X.app"),
+        }
+    }
+
+    #[test]
+    fn the_app_name_is_the_bundle_name_not_a_display_string() {
+        let apps = [
+            installed("Code", Some("com.microsoft.VSCode")),
+            installed("Other", None),
+        ];
+        let (key, label) = app_for("com.microsoft.vscode", &apps);
+        assert_eq!(key.name, "Code");
+        assert_eq!(key.bundle_id.as_deref(), Some("com.microsoft.vscode"));
+        assert_eq!(label, "Code");
+        // Not installed (the usual Leftovers case): no name to match by.
+        let (key, label) = app_for("com.gone.App", &apps);
+        assert_eq!(key.name, "");
+        assert_eq!(label, "com.gone.App");
+    }
+
+    #[test]
+    fn the_button_is_off_when_junk_cleaner_is_hidden_or_the_page_is_busy() {
+        let (_d, mut state, ctx) = loaded();
+        state.prefs.picked.insert("junk");
+        assert_eq!(clear_cache_entry(&state), CacheEntry::Ready);
+        state.prefs.picked.remove("junk");
+        assert_eq!(
+            clear_cache_entry(&state),
+            CacheEntry::Unavailable("Turn on Junk Cleaner in Settings")
+        );
+        assert!(!open_app_caches(&mut state, &ctx, "com.foo.bar"));
+        assert!(!state.app_caches.is_busy(), "no scan may start");
+        assert!(state.app_caches.app_scope().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_storage_request_that_cannot_open_app_caches_says_why_and_stays() {
+        let (_d, mut state, ctx) = loaded();
+        state.prefs.picked.remove("junk");
+        state.storage.request_cache_for_test("com.foo.bar");
+        let mut page = Page::StorageAnalyzer;
+        storage_hand_off(&mut state, &ctx, &mut page);
+        assert_eq!(page, Page::StorageAnalyzer);
+        assert_eq!(
+            state.storage.notice_for_test(),
+            Some("Turn on Junk Cleaner in Settings")
+        );
+        assert!(!state.app_caches.is_busy());
+        // The request was taken: a second pass does nothing.
+        state.storage.set_notice("");
+        storage_hand_off(&mut state, &ctx, &mut page);
+        assert_eq!(state.storage.notice_for_test(), Some(""));
+        // With the page on, the same request opens App Caches.
+        state.prefs.picked.insert("junk");
+        state.storage.request_cache_for_test("com.foo.bar");
+        storage_hand_off(&mut state, &ctx, &mut page);
+        assert_eq!(page, Page::AppCaches);
+        assert!(state.app_caches.is_busy());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_hand_off_starts_a_fresh_scan_limited_to_the_app() {
+        let (_d, mut state, ctx) = loaded();
+        state.prefs.picked.insert("junk");
+        let cache = state.home.join("Library/Caches/com.foo.bar");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a"), b"x").unwrap();
+        assert!(open_app_caches(&mut state, &ctx, "com.foo.bar"));
+        assert!(state.app_caches.is_busy());
+        // A second hand-off while it runs is refused, not queued.
+        assert_eq!(
+            clear_cache_entry(&state),
+            CacheEntry::Unavailable("App Caches is busy. Try again when it finishes.")
+        );
+        assert!(!open_app_caches(&mut state, &ctx, "com.foo.bar"));
+        while state.app_caches.is_busy() {
+            state.app_caches.poll_jobs();
+            std::thread::yield_now();
+        }
+        let scope = state.app_caches.app_scope().expect("scoped");
+        assert_eq!(scope.label(), "com.foo.bar");
+    }
+
+    #[test]
+    fn a_failed_hand_off_always_says_why() {
+        let busy = CacheEntry::Unavailable("App Caches is busy. Try again when it finishes.");
+        assert_eq!(
+            hand_off_notice(busy),
+            "App Caches is busy. Try again when it finishes."
+        );
+        assert_eq!(
+            hand_off_notice(CacheEntry::Ready),
+            "App Caches could not start a scan. Try again."
+        );
     }
 }

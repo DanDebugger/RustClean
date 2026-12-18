@@ -15,6 +15,8 @@ pub(in crate::scan_page) struct GroupRow<'a> {
     pub shown: &'a ShownGroup,
     /// Selected files among the shown ones.
     pub selected: usize,
+    /// The "Clear cache…" button of an App Leftovers row, when it has one.
+    pub cache: Option<&'a crate::scan_page::CacheEntry>,
 }
 
 impl GroupRow<'_> {
@@ -132,6 +134,31 @@ impl GroupRow<'_> {
         }
     }
 
+    /// "Clear cache…": opens App Caches for this bundle id. Returns whether
+    /// it was clicked. Only rows whose key is a bundle id have one.
+    pub fn clear_cache(&self, ui: &mut Ui) -> bool {
+        let Some(entry) = self.cache else {
+            return false;
+        };
+        if !super::leftovers::is_bundle_id(&self.info.title) {
+            return false;
+        }
+        let text = format!("{}  Clear cache…", icon::BROOM);
+        match entry {
+            crate::scan_page::CacheEntry::Ready => ui
+                .add(egui::Button::new(text))
+                .on_hover_text(
+                    "Look at this app's caches in App Caches. Nothing is moved until you confirm.",
+                )
+                .clicked(),
+            crate::scan_page::CacheEntry::Unavailable(why) => {
+                ui.add_enabled(false, egui::Button::new(text))
+                    .on_disabled_hover_text(*why);
+                false
+            }
+        }
+    }
+
     pub fn in_use_badge(&self, ui: &mut Ui) {
         if self.shown.in_use {
             widgets::badge(ui, icon::PLAY, "In use", Tone::Review)
@@ -159,10 +186,17 @@ impl GroupRow<'_> {
         });
     }
 
-    /// The narrow layout's card. Returns the card and a checkbox change.
-    pub fn card(&self, ui: &mut Ui, select_mode: bool, height: f32) -> (Response, Option<bool>) {
+    /// The narrow layout's card. Returns the card, a checkbox change and
+    /// whether "Clear cache…" was clicked.
+    pub fn card(
+        &self,
+        ui: &mut Ui,
+        select_mode: bool,
+        height: f32,
+    ) -> (Response, Option<bool>, bool) {
         let p = palette(ui);
         let mut toggled = None;
+        let mut cache = false;
         let response = widgets::clickable(ui, |ui| {
             egui::Frame::new()
                 .fill(p.surface2)
@@ -181,13 +215,14 @@ impl GroupRow<'_> {
                                 ui.label(RichText::new(format_bytes(self.bytes())).strong());
                                 self.safety(ui);
                                 self.in_use_badge(ui);
+                                cache = self.clear_cache(ui);
                             });
                         });
                     });
                 });
         });
         widgets::describe(&response, self.accessible_label(), false);
-        (response, toggled)
+        (response, toggled, cache)
     }
 }
 

@@ -1,10 +1,12 @@
 //! Safety engine: the last line of defence before anything is removed.
 //!
 //! * [`platform`] – every OS-specific path and file check.
+//! * [`content_guard`] – database, VM, VCS and credential file patterns.
 //! * [`protected_paths`] – locations that must never be cleaned.
 //! * [`validator`] – re-validates a path immediately before removal.
 //! * [`quarantine`] – reversible removal (Trash or RustClean quarantine).
 
+pub mod content_guard;
 pub mod platform;
 pub mod protected_paths;
 pub mod quarantine;

@@ -45,6 +45,52 @@ impl CleanupModule for Fixture {
     }
 }
 
+/// A module that warns only about the files of a plan (like App Caches, which
+/// names the running owners); its plan-less `active_warning` stays silent.
+#[derive(Default)]
+struct PlanAware {
+    text: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl CleanupModule for PlanAware {
+    fn title(&self) -> &str {
+        "PlanAware"
+    }
+    fn refresh(&mut self) {}
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn details(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn prepare_scan(&self) -> ScanSpec {
+        ScanSpec::new(Vec::new(), None)
+    }
+    fn active_warning(&self) -> Option<String> {
+        None
+    }
+    fn active_warning_for(&self, items: &[rustclean_core::PlannedItem]) -> Option<String> {
+        assert!(!items.is_empty(), "asked about an empty plan");
+        self.text.lock().unwrap().clone()
+    }
+}
+
+fn plan_aware_page(text: &Arc<std::sync::Mutex<Option<String>>>) -> ScanPage {
+    let mut p = with_files(
+        vec![
+            file("a", SafetyClass::Safe, 5, 3),
+            file("b", SafetyClass::Safe, 5, 3),
+        ],
+        Arc::default(),
+    );
+    p.module = Box::new(PlanAware { text: text.clone() });
+    p.selected = vec![true, true];
+    p
+}
+
 /// A file `n` bytes large, modified `days` ago.
 fn file(name: &str, class: SafetyClass, bytes: u64, days: u32) -> Candidate {
     Candidate {
@@ -608,6 +654,281 @@ fn a_warning_that_appears_after_the_dialog_opened_blocks_the_cleanup() {
         "the dialog stays, now with the warning"
     );
     assert!(p.active_warning.is_some());
+}
+
+#[test]
+fn a_plan_aware_warning_needs_clean_anyway_before_cleaning() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    assert_eq!(p.active_warning.as_deref(), Some("Slack is running."));
+    let mut h = open(p, 900.0, 860.0);
+    let clean = format!("Move 2 files to {}", widgets::trash_name());
+    assert!(disabled(&h, &clean), "no tick yet");
+    h.get_by_label("Clean anyway").click();
+    settle(&mut h);
+    assert!(!disabled(&h, &clean));
+    assert!(h.state().0.clean_job.is_none());
+}
+
+#[test]
+fn no_plan_aware_warning_means_no_extra_tick() {
+    let text = Arc::new(std::sync::Mutex::new(None));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    let h = open(p, 900.0, 860.0);
+    assert!(!disabled(
+        &h,
+        &format!("Move 2 files to {}", widgets::trash_name())
+    ));
+}
+
+#[test]
+fn a_changed_warning_at_execute_resets_the_acknowledgement_and_does_not_clean() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    p.confirm.as_mut().unwrap().warning_ack = true;
+
+    // Same warning, acknowledged: the check passes. (A simulate never asks.)
+    // Now another app starts before the click.
+    *text.lock().unwrap() = Some("Slack and Discord are running.".to_string());
+    p.execute_confirmed(&egui::Context::default(), false);
+    assert!(p.clean_job.is_none(), "nothing may start");
+    let state = p.confirm.as_ref().expect("the dialog stays open");
+    assert!(!state.warning_ack, "the old tick no longer applies");
+    assert_eq!(
+        p.active_warning.as_deref(),
+        Some("Slack and Discord are running.")
+    );
+}
+
+#[test]
+fn an_unchanged_acknowledged_warning_lets_the_cleanup_go_on() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    // Keep the job's log and quarantine writes inside a temporary home.
+    let tmp = tempfile::tempdir().unwrap();
+    p.home = tmp.path().to_path_buf();
+    p.open_confirm();
+    p.confirm.as_mut().unwrap().warning_ack = true;
+    // The paths do not exist, so the cleaner will skip them; what matters is
+    // that the job starts and the warning did not hold it back.
+    p.execute_confirmed(&egui::Context::default(), false);
+    assert!(p.confirm.is_none());
+    assert!(p.clean_job.is_some());
+}
+
+#[test]
+fn a_simulation_is_not_held_back_by_a_warning() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    // Keep the job's log and quarantine writes inside a temporary home.
+    let tmp = tempfile::tempdir().unwrap();
+    p.home = tmp.path().to_path_buf();
+    p.open_confirm();
+    p.execute_confirmed(&egui::Context::default(), true);
+    assert!(p.confirm.is_none());
+    assert!(p.clean_job.is_some());
+}
+
+#[test]
+fn a_warning_that_changes_while_the_dialog_is_open_resets_the_tick() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    p.confirm.as_mut().unwrap().warning_ack = true;
+    *text.lock().unwrap() = Some("Slack and Discord are running.".to_string());
+    // Not due yet: nothing is recomputed between polls.
+    p.refresh_warning(&egui::Context::default());
+    assert!(p.confirm.as_ref().unwrap().warning_ack);
+    p.last_warning_check = Some(Instant::now() - WARNING_CHECK_INTERVAL);
+    p.refresh_warning(&egui::Context::default());
+    assert!(!p.confirm.as_ref().unwrap().warning_ack);
+    assert_eq!(
+        p.active_warning.as_deref(),
+        Some("Slack and Discord are running.")
+    );
+    // An unchanged text keeps a fresh tick.
+    p.confirm.as_mut().unwrap().warning_ack = true;
+    p.last_warning_check = Some(Instant::now() - WARNING_CHECK_INTERVAL);
+    p.refresh_warning(&egui::Context::default());
+    assert!(p.confirm.as_ref().unwrap().warning_ack);
+}
+
+/// Makes the next frame poll the warning.
+fn poll_due(h: &mut Harness<'_, (ScanPage, f32)>) {
+    h.state_mut().0.last_warning_check = Some(Instant::now() - WARNING_CHECK_INTERVAL);
+}
+
+fn set(text: &Arc<std::sync::Mutex<Option<String>>>, v: Option<&str>) {
+    *text.lock().unwrap() = v.map(str::to_string);
+}
+
+#[test]
+fn an_app_that_starts_after_the_dialog_opened_needs_a_fresh_tick() {
+    let text = Arc::new(std::sync::Mutex::new(None));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    let mut h = open(p, 900.0, 860.0);
+    let clean = format!("Move 2 files to {}", widgets::trash_name());
+    assert!(!disabled(&h, &clean), "nothing is running yet");
+    // Slack starts while the dialog is open.
+    set(&text, Some("Slack is running."));
+    poll_due(&mut h);
+    settle(&mut h);
+    h.get_by_label("Clean anyway");
+    assert!(disabled(&h, &clean), "the button must wait for the tick");
+    // A click on the disabled button must not start anything.
+    h.get_by_label(&clean).click();
+    settle(&mut h);
+    assert!(h.state().0.clean_job.is_none());
+    assert!(h.state().0.confirm.is_some());
+    h.get_by_label("Clean anyway").click();
+    settle(&mut h);
+    assert!(!disabled(&h, &clean));
+}
+
+#[test]
+fn one_app_becoming_two_while_open_disables_the_button_again() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    let mut h = open(p, 900.0, 860.0);
+    let clean = format!("Move 2 files to {}", widgets::trash_name());
+    h.get_by_label("Clean anyway").click();
+    settle(&mut h);
+    assert!(!disabled(&h, &clean));
+    set(&text, Some("Slack and Discord are running."));
+    poll_due(&mut h);
+    settle(&mut h);
+    assert!(disabled(&h, &clean), "the old tick must not carry over");
+    assert!(!h.state().0.confirm.as_ref().unwrap().warning_ack);
+    assert!(
+        h.query_all_by_label_contains("Slack and Discord are running")
+            .count()
+            >= 1
+    );
+}
+
+#[test]
+fn a_warning_that_clears_while_open_never_cleans_by_itself() {
+    let text = Arc::new(std::sync::Mutex::new(Some("Slack is running.".to_string())));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    let mut h = open(p, 900.0, 860.0);
+    h.get_by_label("Clean anyway").click();
+    settle(&mut h);
+    set(&text, None);
+    poll_due(&mut h);
+    settle(&mut h);
+    let page = &h.state().0;
+    assert!(page.active_warning.is_none());
+    assert!(page.clean_job.is_none(), "quitting an app must not clean");
+    assert!(page.confirm.is_some(), "the dialog stays open");
+    // The same app starting again is a new warning: the old tick is gone.
+    set(&text, Some("Slack is running."));
+    poll_due(&mut h);
+    settle(&mut h);
+    assert!(!h.state().0.confirm.as_ref().unwrap().warning_ack);
+}
+
+#[test]
+fn a_warning_that_flips_between_polls_is_judged_by_its_text_at_the_click() {
+    let a = "Slack is running.";
+    let click = |at_click: &str| {
+        let text = Arc::new(std::sync::Mutex::new(Some(a.to_string())));
+        let mut p = plan_aware_page(&text);
+        let tmp = tempfile::tempdir().unwrap();
+        p.home = tmp.path().to_path_buf();
+        p.open_confirm();
+        p.confirm.as_mut().unwrap().warning_ack = true;
+        // The warning clears and comes back between two polls: the page never
+        // saw the gap, so the tick and the shown text still stand.
+        set(&text, None);
+        set(&text, Some(at_click));
+        p.execute_confirmed(&egui::Context::default(), false);
+        p
+    };
+    // Same text as the one ticked: the cleanup goes ahead.
+    let p = click(a);
+    assert!(p.confirm.is_none() && p.clean_job.is_some());
+    // A different text at the click must not reuse the tick.
+    let p = click("Slack and Discord are running.");
+    assert!(p.clean_job.is_none(), "nothing may start");
+    let state = p.confirm.as_ref().expect("the dialog stays open");
+    assert!(!state.warning_ack);
+    assert_eq!(
+        p.active_warning.as_deref(),
+        Some("Slack and Discord are running.")
+    );
+}
+
+#[test]
+fn no_warning_does_not_bypass_the_review_acknowledgement() {
+    for warning in [None, Some("Slack is running.")] {
+        let text = Arc::new(std::sync::Mutex::new(warning.map(str::to_string)));
+        let mut p = plan_aware_page(&text);
+        p.report.as_mut().unwrap().candidates[1].class = SafetyClass::Review;
+        p.open_confirm();
+        p.confirm.as_mut().unwrap().warning_ack = true;
+        p.execute_confirmed(&egui::Context::default(), false);
+        assert!(p.clean_job.is_none(), "{warning:?}");
+        assert!(p.error.as_deref().is_some_and(|e| e.contains("review")));
+        // The dialog's button also needs the Review tick.
+        let mut p = plan_aware_page(&text);
+        p.report.as_mut().unwrap().candidates[1].class = SafetyClass::Review;
+        p.open_confirm();
+        let h = open(p, 900.0, 860.0);
+        let clean = format!("Move 2 files to {}", widgets::trash_name());
+        assert!(disabled(&h, &clean), "{warning:?}");
+    }
+}
+
+#[test]
+fn strange_warning_text_does_not_break_the_dialog_at_any_width() {
+    let long = "x".repeat(5000);
+    let texts = [
+        "Slack\nDiscord\r\n are running.".to_string(),
+        "\u{202E}gnp.exe\u{202C} is running.\u{200F}".to_string(),
+        format!("{long} is running."),
+        "\u{0}\u{7}\u{1b}[31mred is running.".to_string(),
+    ];
+    for t in texts {
+        for width in [390.0, 700.0, 1280.0] {
+            let text = Arc::new(std::sync::Mutex::new(Some(t.clone())));
+            let mut p = plan_aware_page(&text);
+            p.open_confirm();
+            let mut h = open(p, width, 800.0);
+            h.get_by_label("Clean anyway");
+            let clean = format!("Move 2 files to {}", widgets::trash_name());
+            assert!(disabled(&h, &clean));
+            assert!(
+                h.state().1 <= 1.0,
+                "drew {} px past the window at {width}",
+                h.state().1
+            );
+            h.get_by_label("Clean anyway").click();
+            settle(&mut h);
+            assert!(!disabled(&h, &clean));
+        }
+    }
+}
+
+#[test]
+fn the_warning_poll_asks_again_later_not_continuously() {
+    let text = Arc::new(std::sync::Mutex::new(None));
+    let mut p = plan_aware_page(&text);
+    p.open_confirm();
+    let ctx = egui::Context::default();
+    let first = p.last_warning_check;
+    p.refresh_warning(&ctx);
+    assert_eq!(
+        p.last_warning_check, first,
+        "polled again before it was due"
+    );
+    assert!(WARNING_CHECK_INTERVAL >= Duration::from_secs(1));
+    assert!(WARNING_CHECK_INTERVAL <= Duration::from_secs(10));
 }
 
 #[test]
@@ -1230,4 +1551,576 @@ fn opening_the_confirmation_with_the_keyboard_does_not_confirm_it() {
     let p = &h.state().0;
     assert!(p.confirm.is_some());
     assert!(p.clean_job.is_none() && p.result.is_none());
+}
+
+/// The per-app scope of App Caches: it only hides files and pre-ticks Safe
+/// files in folders named for the app.
+mod scoped {
+    use super::*;
+    use rustclean_core::ScanTarget;
+    use rustclean_junk::AppMatch;
+
+    /// A module that scans fixed folders, standing in for App Caches.
+    struct Dirs(Vec<(String, PathBuf, SafetyClass)>);
+
+    impl CleanupModule for Dirs {
+        fn title(&self) -> &str {
+            "Dirs"
+        }
+        fn refresh(&mut self) {}
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn details(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn notes(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn prepare_scan(&self) -> ScanSpec {
+            let targets = self
+                .0
+                .iter()
+                .map(|(n, p, c)| ScanTarget::new(n, p.clone(), *c))
+                .collect();
+            ScanSpec::new(targets, None)
+        }
+        fn active_warning(&self) -> Option<String> {
+            None
+        }
+    }
+
+    struct Fx {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        page: ScanPage,
+    }
+
+    impl Fx {
+        fn root(&self, name: &str) -> PathBuf {
+            self.home.join(name)
+        }
+        fn scope(&self) -> AppCacheScope {
+            AppCacheScope::new(
+                "Fixture App",
+                AppMatch {
+                    exact: vec![self.root("exact"), self.root("exact_review")],
+                    by_name: vec![self.root("by_name")],
+                },
+            )
+        }
+        fn index(&self, suffix: &str) -> usize {
+            self.page
+                .report
+                .as_ref()
+                .unwrap()
+                .candidates
+                .iter()
+                .position(|c| c.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("{suffix} not scanned"))
+        }
+        fn class_of(&self, suffix: &str) -> SafetyClass {
+            self.page.report.as_ref().unwrap().candidates[self.index(suffix)].class
+        }
+        fn ticked(&self) -> Vec<String> {
+            let r = self.page.report.as_ref().unwrap();
+            let mut v: Vec<String> = r
+                .candidates
+                .iter()
+                .zip(&self.page.selected)
+                .filter(|(_, s)| **s)
+                .map(|(c, _)| {
+                    c.path
+                        .strip_prefix(&self.home)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            v.sort();
+            v
+        }
+        fn shown(&self) -> Vec<String> {
+            let r = self.page.report.as_ref().unwrap();
+            let mut v: Vec<String> = self
+                .page
+                .visible
+                .iter()
+                .map(|&i| {
+                    r.candidates[i]
+                        .path
+                        .strip_prefix(&self.home)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            v.sort();
+            v
+        }
+        fn planned(&self) -> Vec<PathBuf> {
+            self.page
+                .confirm
+                .as_ref()
+                .map(|c| c.plan.items().iter().map(|i| i.path.clone()).collect())
+                .unwrap_or_default()
+        }
+        fn scan(&mut self) {
+            let ctx = egui::Context::default();
+            self.page.start_scan(&ctx);
+            self.wait();
+        }
+        fn wait(&mut self) {
+            while self.page.scan_job.is_some() {
+                self.page.poll_jobs();
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// exact/ and exact_review/ belong to the app, by_name/ is listed under
+    /// its name only, other/ is another app's.
+    fn fixture() -> Fx {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(tmp.path()).unwrap();
+        let mut dirs = Vec::new();
+        for (name, class, files) in [
+            (
+                "exact",
+                SafetyClass::Safe,
+                &["a.bin", "b.bin", ".env", "state.sqlite-journal"][..],
+            ),
+            ("exact_review", SafetyClass::Review, &["r.bin"][..]),
+            ("by_name", SafetyClass::Safe, &["n.bin"][..]),
+            ("other", SafetyClass::Safe, &["o.bin"][..]),
+        ] {
+            let root = home.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            for f in files {
+                std::fs::write(root.join(f), b"data").unwrap();
+            }
+            dirs.push((name.to_string(), root, class));
+        }
+        let page = ScanPage::new(
+            "scoped",
+            Box::new(Dirs(dirs)),
+            home.clone(),
+            ProtectionRules::for_home(&home),
+        );
+        Fx {
+            _tmp: tmp,
+            home,
+            page,
+        }
+    }
+
+    #[test]
+    fn the_scope_applies_when_the_scan_finishes_not_before() {
+        let mut f = fixture();
+        f.scan();
+        assert!(f.page.app_scope.is_none());
+        assert_eq!(f.shown().len(), 7, "{:?}", f.shown());
+        let ctx = egui::Context::default();
+        assert!(f.page.start_scoped_scan(f.scope(), &ctx));
+        // Still the unscoped results while the scan runs.
+        assert!(f.page.app_scope.is_none() && f.page.pending_scope.is_some());
+        assert_eq!(f.shown().len(), 7);
+        f.wait();
+        assert!(f.page.app_scope.is_some() && f.page.pending_scope.is_none());
+        assert!(f.page.select_mode);
+    }
+
+    #[test]
+    fn only_safe_files_in_exact_folders_are_ticked_and_others_are_hidden() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        // Protected stays Protected wherever it sits in the cache.
+        assert_eq!(f.class_of(".env"), SafetyClass::Protected);
+        assert_eq!(f.class_of("state.sqlite-journal"), SafetyClass::Protected);
+        assert_eq!(f.ticked(), ["exact/a.bin", "exact/b.bin"]);
+        // Review and by-name files are shown, never pre-ticked.
+        let shown = f.shown();
+        assert!(shown.contains(&"exact_review/r.bin".to_string()));
+        assert!(shown.contains(&"by_name/n.bin".to_string()));
+        // Another app's folder is hidden.
+        assert!(!shown.iter().any(|p| p.starts_with("other/")), "{shown:?}");
+    }
+
+    #[test]
+    fn by_name_files_are_labelled_and_exact_ones_are_not() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        let scope = f.page.app_scope.as_ref().unwrap();
+        assert!(scope.is_by_name(&f.root("by_name")));
+        assert!(!scope.is_by_name(&f.root("exact")));
+        assert!(!scope.is_by_name(&f.root("other")));
+        let h = open(f.page, 1280.0, 860.0);
+        h.get_by_label_contains("Matched by name only \u{b7}");
+    }
+
+    #[test]
+    fn a_cancelled_scan_drops_the_scope() {
+        let mut f = fixture();
+        f.scan();
+        f.page.pending_scope = Some(f.scope());
+        let release = f.page.hold_scan_for_test();
+        f.page.cancel_scan();
+        drop(release);
+        f.wait();
+        assert!(f.page.pending_scope.is_none() && f.page.app_scope.is_none());
+        assert_eq!(f.shown().len(), 7, "the earlier results are kept");
+    }
+
+    #[test]
+    fn a_scan_that_cannot_start_drops_the_scope() {
+        let mut f = fixture();
+        f.page.module = Box::new(Unavailable);
+        assert!(
+            !f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        assert!(f.page.pending_scope.is_none() && f.page.app_scope.is_none());
+    }
+
+    struct Unavailable;
+    impl CleanupModule for Unavailable {
+        fn title(&self) -> &str {
+            "Unavailable"
+        }
+        fn refresh(&mut self) {}
+        fn is_available(&self) -> bool {
+            false
+        }
+        fn details(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn notes(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn prepare_scan(&self) -> ScanSpec {
+            ScanSpec::new(Vec::new(), None)
+        }
+        fn active_warning(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_busy_page_refuses_a_scoped_scan_and_keeps_its_state() {
+        let mut f = fixture();
+        f.scan();
+        let release = f.page.hold_scan_for_test();
+        assert!(
+            !f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        assert!(f.page.pending_scope.is_none());
+        drop(release);
+    }
+
+    #[test]
+    fn show_all_apps_clears_the_scope_and_the_selection() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        assert!(!f.ticked().is_empty());
+        f.page.open_confirm();
+        assert!(f.page.confirm.is_some());
+        f.page.show_all_apps();
+        assert!(f.page.app_scope.is_none());
+        assert!(f.ticked().is_empty());
+        assert!(f.page.confirm.is_none());
+        assert_eq!(f.shown().len(), 7);
+    }
+
+    #[test]
+    fn the_show_all_apps_button_leaves_the_scope() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        let mut h = open(f.page, 1280.0, 860.0);
+        h.get_by_label("Show all apps").click();
+        settle(&mut h);
+        assert!(h.state().0.app_scope.is_none());
+    }
+
+    #[test]
+    fn hidden_ticks_never_reach_the_plan() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        // A stray tick on another app's file, and on a by-name file.
+        let (other, name) = (f.index("o.bin"), f.index("n.bin"));
+        f.page.selected[other] = true;
+        f.page.selected[name] = true;
+        f.page.open_confirm();
+        let roots = [f.root("exact"), f.root("exact_review"), f.root("by_name")];
+        let planned = f.planned();
+        assert!(!planned.is_empty());
+        assert!(
+            planned
+                .iter()
+                .all(|p| roots.iter().any(|r| p.starts_with(r))),
+            "{planned:?}"
+        );
+        assert!(!planned.contains(&f.root("other").join("o.bin")));
+        // A tick the user made on a by-name file is theirs to make.
+        assert!(planned.contains(&f.root("by_name").join("n.bin")));
+        // Unticking inside the dialog rebuilds the plan the same way.
+        f.page
+            .exclude_from_confirm(&[f.root("by_name").join("n.bin")]);
+        let planned = f.planned();
+        assert!(
+            !planned.contains(&f.root("other").join("o.bin")),
+            "{planned:?}"
+        );
+        assert!(!planned.contains(&f.root("by_name").join("n.bin")));
+        assert_eq!(planned.len(), 2, "{planned:?}");
+    }
+
+    #[test]
+    fn a_page_without_a_scope_plans_every_tick_as_before() {
+        let mut f = fixture();
+        f.scan();
+        let other = f.index("o.bin");
+        f.page.selected[other] = true;
+        f.page.open_confirm();
+        assert_eq!(f.planned(), [f.root("other").join("o.bin")]);
+    }
+
+    #[test]
+    fn a_scan_nobody_scoped_ends_the_scope_and_its_ticks() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        assert!(f.page.is_scoped() && !f.ticked().is_empty());
+        // Rescan, Smart Scan and the sidebar all start an ordinary scan.
+        f.page.selected.iter_mut().for_each(|s| *s = false);
+        f.scan();
+        assert!(!f.page.is_scoped());
+        assert!(f.ticked().is_empty(), "the user's unticks are not undone");
+        assert_eq!(f.shown().len(), 7);
+    }
+
+    #[test]
+    fn the_summary_cards_follow_the_scope() {
+        let mut f = fixture();
+        f.scan();
+        let h = open(f.page, 1280.0, 860.0);
+        h.get_by_label_contains("Found (estimate)");
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        let h = open(f.page, 1280.0, 860.0);
+        assert!(h.query_by_label_contains("Found (estimate)").is_none());
+    }
+
+    #[test]
+    fn an_app_with_no_cache_says_so() {
+        let mut f = fixture();
+        let none = AppCacheScope::new("Empty", AppMatch::default());
+        assert!(f.page.start_scoped_scan(none, &egui::Context::default()));
+        f.wait();
+        assert!(f.shown().is_empty() && f.ticked().is_empty());
+        let h = open(f.page, 900.0, 860.0);
+        h.get_by_label("No cache found for this app");
+    }
+
+    /// The app is uninstalled (its cache folder goes) between the scan and
+    /// the confirmation: the cleaner skips what is gone and reports it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn files_gone_between_scan_and_confirm_are_skipped_and_reported() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        f.page.method = RemovalMethod::Quarantine;
+        f.page.open_confirm();
+        assert_eq!(f.planned().len(), 2);
+        std::fs::remove_file(f.root("exact").join("a.bin")).unwrap();
+        f.page.execute_confirmed(&egui::Context::default(), false);
+        assert!(f.page.clean_job.is_some(), "{:?}", f.page.error);
+        while f.page.clean_job.is_some() {
+            f.page.poll_jobs();
+            std::thread::yield_now();
+        }
+        let done = f.page.result.as_ref().unwrap();
+        assert_eq!(done.done.files, 1, "only the file still there moves");
+        assert_eq!(
+            done.skipped + done.failed,
+            1,
+            "the missing file is reported"
+        );
+        assert!(
+            done.problems.iter().any(|l| l.contains("a.bin")),
+            "{:?}",
+            done.problems
+        );
+        // Nothing outside the scope was touched.
+        assert!(f.root("other").join("o.bin").exists());
+        assert!(f.root("by_name").join("n.bin").exists());
+        assert!(f.root("exact").join(".env").exists());
+    }
+
+    #[test]
+    fn bulk_actions_never_tick_files_the_scope_hides() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        f.page.selected.iter_mut().for_each(|s| *s = false);
+        f.page.recommended.iter_mut().for_each(|r| *r = true);
+        f.page.select_recommended();
+        assert!(
+            !f.ticked().iter().any(|p| p.starts_with("other/")),
+            "{:?}",
+            f.ticked()
+        );
+        assert!(!f.ticked().is_empty());
+        f.page.selected.iter_mut().for_each(|s| *s = false);
+        f.page.toggle_category("other", true);
+        assert!(f.ticked().is_empty(), "{:?}", f.ticked());
+        // "Select all safe" in the action bar.
+        let mut h = open(f.page, 1280.0, 860.0);
+        h.get_by_label_contains("Select all safe").click();
+        settle(&mut h);
+        let page = &h.state().0;
+        let r = page.report.as_ref().unwrap();
+        let hidden_ticked = r
+            .candidates
+            .iter()
+            .zip(&page.selected)
+            .any(|(c, s)| *s && c.target_root.ends_with("other"));
+        assert!(!hidden_ticked, "a hidden app's file was ticked");
+        // Safe files of the app: exact/a, exact/b and by_name/n; the bar counts those.
+        h.get_by_label_contains("Clean 3 selected");
+    }
+
+    #[test]
+    fn the_bar_counts_only_what_the_plan_can_hold() {
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        f.page.selected.iter_mut().for_each(|s| *s = false);
+        let other = f.index("o.bin");
+        f.page.selected[other] = true;
+        let h = open(f.page, 1280.0, 860.0);
+        h.get_by_label_contains("Clean 0 selected");
+        assert!(disabled(&h, "\u{ec54}  Clean 0 selected\u{2026}"));
+    }
+
+    #[test]
+    fn the_category_picker_is_gone_while_scoped_at_medium_width() {
+        use egui::accesskit::Role;
+        let pickers =
+            |h: &Harness<'_, (ScanPage, f32)>| h.query_all_by_role(Role::ComboBox).count();
+        let mut f = fixture();
+        f.scan();
+        let all = pickers(&open(f.page, 900.0, 860.0));
+        let mut f = fixture();
+        assert!(
+            f.page
+                .start_scoped_scan(f.scope(), &egui::Context::default())
+        );
+        f.wait();
+        // Selecting adds the removal-method picker; compare like with like.
+        f.page.select_mode = false;
+        let scoped = pickers(&open(f.page, 900.0, 860.0));
+        assert_eq!(scoped + 2, all, "the category and safety pickers go");
+    }
+
+    #[test]
+    fn a_reported_problem_is_shown_on_the_page() {
+        let mut f = fixture();
+        f.page
+            .report_problem("App Caches could not start. Try again.");
+        let h = open(f.page, 900.0, 860.0);
+        h.get_by_label_contains("App Caches could not start");
+    }
+}
+
+/// The "Clear cache…" button of an App Leftovers row only reports which
+/// bundle ID was chosen; the hand-off is in `app.rs`.
+mod leftovers_entry {
+    use super::*;
+
+    fn page(entry: Option<CacheEntry>) -> ScanPage {
+        let mut c = file("a", SafetyClass::Safe, 5, 3);
+        c.context = Some("com.foo.bar".into());
+        let mut p = with_files(vec![c], Arc::default());
+        p.module_view = views::for_page("leftovers");
+        p.set_cache_entry(entry);
+        p.report_changed();
+        p
+    }
+
+    #[test]
+    fn the_button_names_the_bundle_id_of_its_row_at_every_width() {
+        for width in [1280.0, 900.0, 390.0] {
+            let mut h = open(page(Some(CacheEntry::Ready)), width, 860.0);
+            h.get_by_label_contains("Clear cache").click();
+            settle(&mut h);
+            assert_eq!(
+                h.state_mut().0.take_cache_request().as_deref(),
+                Some("com.foo.bar"),
+                "{width}"
+            );
+            assert_eq!(h.state_mut().0.take_cache_request(), None, "taken once");
+        }
+    }
+
+    #[test]
+    fn a_disabled_button_asks_for_nothing() {
+        let off = CacheEntry::Unavailable("Turn on Junk Cleaner in Settings");
+        let mut h = open(page(Some(off)), 1280.0, 860.0);
+        assert!(disabled(&h, "\u{ec54}  Clear cache…"));
+        h.get_by_label_contains("Clear cache").click();
+        settle(&mut h);
+        assert_eq!(h.state_mut().0.take_cache_request(), None);
+    }
+
+    #[test]
+    fn other_pages_and_unknown_ids_have_no_button() {
+        let h = open(page(None), 1280.0, 860.0);
+        assert!(h.query_by_label_contains("Clear cache").is_none());
+        let mut c = file("a", SafetyClass::Safe, 5, 3);
+        c.context = None;
+        let mut p = with_files(vec![c], Arc::default());
+        p.module_view = views::for_page("leftovers");
+        p.set_cache_entry(Some(CacheEntry::Ready));
+        p.report_changed();
+        let h = open(p, 1280.0, 860.0);
+        assert!(h.query_by_label_contains("Clear cache").is_none());
+    }
 }

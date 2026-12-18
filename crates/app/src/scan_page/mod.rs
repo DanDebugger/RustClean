@@ -26,7 +26,10 @@ use crate::theme::{self, palette};
 use crate::widgets::format_bytes;
 use crate::widgets::{self, Tone};
 
+mod app_scope;
 mod category;
+#[cfg(test)]
+mod clear_cache_tests;
 mod confirm;
 mod detail;
 mod filters;
@@ -37,10 +40,12 @@ mod result;
 mod stats;
 mod views;
 
+pub use app_scope::AppCacheScope;
 use confirm::ConfirmState;
 use detail::LiveInfo;
 use filters::ClassFilter;
 pub use filters::StorageScope;
+pub use list::CacheEntry;
 pub use result::open_operation_log;
 use result::{CleanOutcome, Completion};
 use stats::{CategoryStats, ReportStats, SelectionCache, Sort};
@@ -128,6 +133,14 @@ pub struct ScanPage {
     class_filter: ClassFilter,
     search: String,
     storage_scope: Option<StorageScope>,
+    /// Limits the list to one app's caches (App Caches only).
+    app_scope: Option<AppCacheScope>,
+    /// The scope the running scan will apply when it finishes.
+    pending_scope: Option<AppCacheScope>,
+    /// What the "Clear cache…" button of an App Leftovers row may do.
+    cache_entry: Option<CacheEntry>,
+    /// The bundle id of the Leftovers row whose button was clicked.
+    cache_request: Option<String>,
     sort: Sort,
     /// Indices of the files the filters show, in list order.
     visible: Vec<usize>,
@@ -194,6 +207,10 @@ impl ScanPage {
             class_filter: ClassFilter::All,
             search: String::new(),
             storage_scope: None,
+            app_scope: None,
+            pending_scope: None,
+            cache_entry: None,
+            cache_request: None,
             sort: Sort::default(),
             visible: Vec::new(),
             stats: ReportStats::default(),
@@ -278,11 +295,17 @@ impl ScanPage {
         self.module.refresh();
         if !self.module.is_available() {
             self.error = Some("Nothing to scan: see details above.".into());
+            self.pending_scope = None;
             return;
         }
         self.error = None;
         self.notice = None;
         self.result = None;
+        // A scan nobody scoped (Rescan, Smart Scan) shows every app again,
+        // without the pre-ticks of the earlier scope.
+        if self.pending_scope.is_none() && self.app_scope.is_some() {
+            self.show_all_apps();
+        }
         let spec = self.module.prepare_scan();
         let rules = self.rules.clone();
         let job = Job::spawn(&format!("{}-scan", self.id), ctx.clone(), move |progress| {
@@ -290,8 +313,23 @@ impl ScanPage {
         });
         match job {
             Ok(job) => self.scan_job = Some(job),
-            Err(e) => self.error = Some(format!("could not start scan: {e}")),
+            Err(e) => {
+                self.pending_scope = None;
+                self.error = Some(format!("could not start scan: {e}"));
+            }
         }
+    }
+
+    /// Starts a fresh scan whose results are limited to one app. Returns
+    /// false, changing nothing, while a scan or cleanup is running: that
+    /// scan's running-app snapshot would not be fresh.
+    pub fn start_scoped_scan(&mut self, scope: AppCacheScope, ctx: &egui::Context) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        self.pending_scope = Some(scope);
+        self.start_scan(ctx);
+        self.scan_job.is_some()
     }
 
     /// Call every frame regardless of which page is visible, so background
@@ -305,6 +343,7 @@ impl ScanPage {
                 // previous results and selection stay as they were.
                 Poll::Done(report) if report.cancelled || job.progress.is_cancelled() => {
                     self.scan_job = None;
+                    self.pending_scope = None;
                     self.notice = Some(if self.report.is_some() {
                         "Scan cancelled. Previous results kept."
                     } else {
@@ -322,6 +361,8 @@ impl ScanPage {
                         .iter()
                         .map(|c| rustclean_core::is_recommended(c, now))
                         .collect();
+                    // After the reset above, so it ticks nothing stale.
+                    self.apply_pending_scope(&report);
                     self.report = Some(report);
                     self.last_scan = Some(SystemTime::now());
                     self.scan_job = None;
@@ -340,6 +381,7 @@ impl ScanPage {
                 }
                 Poll::Crashed => {
                     self.scan_job = None;
+                    self.pending_scope = None;
                     self.error =
                         Some("The scan stopped unexpectedly. See logs for details.".into());
                 }
@@ -441,7 +483,19 @@ impl ScanPage {
             .last_warning_check
             .is_none_or(|t| t.elapsed() >= WARNING_CHECK_INTERVAL)
         {
-            self.active_warning = self.module.active_warning();
+            // While the confirmation is open the check is for its files, so
+            // the warning names the apps that own them. A changed warning
+            // is a different thing to acknowledge.
+            let next = match &self.confirm {
+                Some(c) => self.module.active_warning_for(c.plan.items()),
+                None => self.module.active_warning(),
+            };
+            if next != self.active_warning
+                && let Some(c) = &mut self.confirm
+            {
+                c.warning_ack = false;
+            }
+            self.active_warning = next;
             self.last_warning_check = Some(Instant::now());
         }
         ctx.request_repaint_after(WARNING_CHECK_INTERVAL);
@@ -509,6 +563,12 @@ impl ScanPage {
         self.report_changed();
     }
 
+    /// Test helper: the report on show (empty when there is none).
+    #[cfg(test)]
+    pub fn report_for_test(&self) -> ScanReport {
+        self.report.clone().unwrap_or_default()
+    }
+
     /// Test helper: a scan that runs until the returned sender is dropped.
     #[cfg(test)]
     pub fn hold_scan_for_test(&mut self) -> std::sync::mpsc::Sender<()> {
@@ -565,6 +625,61 @@ impl ScanPage {
     #[cfg(test)]
     pub fn close_confirm_for_test(&mut self) {
         self.confirm = None;
+    }
+
+    /// Test helper: open the confirmation for every selectable file (Safe
+    /// and Review), optionally with a live warning such as "Chrome is
+    /// running", and tick every acknowledgement so the clean button is
+    /// enabled. Returns whether the dialog opened.
+    #[cfg(test)]
+    pub fn acked_confirm_for_test(&mut self, warning: Option<&str>) -> bool {
+        self.select_mode = true;
+        if let Some(r) = &self.report {
+            for (s, c) in self.selected.iter_mut().zip(&r.candidates) {
+                *s = c.class.is_selectable();
+            }
+        }
+        self.open_confirm();
+        if let Some(w) = warning {
+            self.active_warning = Some(w.to_string());
+            // Not due for an hour, so a slow test machine cannot let the
+            // poll replace the injected warning mid-test.
+            self.last_warning_check = Some(Instant::now() + Duration::from_secs(3600));
+        }
+        let Some(state) = &mut self.confirm else {
+            return false;
+        };
+        state.review_ack = true;
+        state.warning_ack = true;
+        true
+    }
+
+    /// The label of the open confirmation's clean button ("Move 3 files to
+    /// Trash", "Quarantine 3 files"), or `None` when no confirmation is open.
+    #[cfg(test)]
+    pub fn confirm_label_for_test(&self) -> Option<String> {
+        let plan = &self.confirm.as_ref()?.plan;
+        let files = stats::files(plan.items().len());
+        Some(match plan.method {
+            RemovalMethod::Trash => format!("Move {files} to {}", widgets::trash_name()),
+            RemovalMethod::Quarantine => format!("Quarantine {files}"),
+        })
+    }
+
+    /// Shows (or hides, with `None`) the "Clear cache…" button on this page's
+    /// grouped rows. Only App Leftovers uses it.
+    pub fn set_cache_entry(&mut self, entry: Option<CacheEntry>) {
+        self.cache_entry = entry;
+    }
+
+    /// Shows a plain message on the page (cleared by the next scan).
+    pub fn report_problem(&mut self, text: &str) {
+        self.error = Some(text.to_string());
+    }
+
+    /// The bundle ID of the row whose "Clear cache…" was clicked, taken once.
+    pub fn take_cache_request(&mut self) -> Option<String> {
+        self.cache_request.take()
     }
 
     /// A line for the activity feed, taken once.
@@ -648,6 +763,7 @@ impl ScanPage {
         if let Some(w) = &self.active_warning {
             warn(ui, w);
         }
+        self.scope_row(ui);
         let Some(report) = &self.report else {
             self.no_results_ui(ui);
             return;
@@ -666,7 +782,10 @@ impl ScanPage {
             warn(ui, &running_text(running, compact));
         }
 
-        self.recommendation_banner(ui, compact);
+        // Its "recommended" files are the whole page's, not this app's.
+        if self.app_scope.is_none() {
+            self.recommendation_banner(ui, compact);
+        }
 
         if !compact {
             ui.add_space(4.0);
@@ -678,8 +797,8 @@ impl ScanPage {
                 let h = ui.available_height();
                 // A grouped page with a single category needs no category
                 // list: the groups are the overview.
-                let categories =
-                    self.module_view.group_by.is_none() || self.stats.categories.len() > 1;
+                let categories = self.app_scope.is_none()
+                    && (self.module_view.group_by.is_none() || self.stats.categories.len() > 1);
                 ui.horizontal_top(|ui| {
                     if categories {
                         ui.allocate_ui_with_layout(
@@ -792,8 +911,10 @@ impl ScanPage {
         // the cards: the figures take the subtitle's place.
         let short = ctx.content_rect().height() < SHORT_WINDOW
             || (self.select_mode && layout != Breakpoint::Wide);
+        // The figures are for the whole page, not for the one app on show.
+        let figures_apply = self.app_scope.is_none();
         let subtitle = match self.last_scan {
-            _ if short && self.report.is_some() => {
+            _ if short && self.report.is_some() && figures_apply => {
                 let figures: Vec<String> = self
                     .summary_figures()
                     .iter()
@@ -851,7 +972,7 @@ impl ScanPage {
         if self.clean_job.is_some() || self.result.is_some() {
             return;
         }
-        if self.report.is_some() && !short {
+        if self.report.is_some() && !short && figures_apply {
             self.summary_cards(ui);
         }
         if let Some(job) = &self.scan_job {

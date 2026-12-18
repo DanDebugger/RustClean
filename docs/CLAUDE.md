@@ -44,8 +44,13 @@ build.
    half-deleted tree.
 6. **Protected stays protected.** Never shrink `ProtectionRules` or the
    per-OS lists in `safety/src/platform.rs`. Database, VM-disk and Git files
-   (`storage::DataFileClassifier`) and key/credential-like paths
-   (`apps::SensitiveClassifier`) are Protected wherever they appear.
+   and key/credential-like paths are Protected wherever they appear, for
+   every module, by construction: the patterns live in
+   `safety::content_guard`, `core::BaseClassifier` applies them to every scan
+   (no module can opt out) and `PathValidator` re-applies them at cleanup
+   time. `storage::DataFileClassifier` and `apps::SensitiveClassifier` remain
+   as thin wrappers over the same functions. Never narrow those patterns.
+   Key/credential words (`keys`, `secret`, `seed`, `.pem` and similar) are matched in the path below the user's home folder, not in the home path itself or above it, so a user name such as `keysmith` does not protect everything (maintainer sign-off 2026-12-18). Database, VM, Git and credential-file rules match the whole path. Do not widen the home exemption.
 7. **Scans are read-only.** Never follow symlinks; never cross into another
    file system (mounted folders such as `~/OrbStack` are skipped).
 8. **No network.** The only connection allowed is the local Docker socket or
@@ -54,7 +59,9 @@ build.
    image. Real removals need the irreversibility acknowledgement.
 10. **Irreversible or risky actions need explicit confirmation in the UI**
     (Review files, live warnings such as "Chrome is running", Docker,
-    quarantine purge).
+    quarantine purge, and including a sensitive item in a backup).
+11. **Backup and restore write only inside the folder the user chose for that run and in RustClean's own app data. Manifests are untrusted: every path must be relative, free of `..`, root and drive prefixes, reserved names and symlink components, and must resolve under the destination. Every file is written to a temporary name, hash-verified, and placed with `platform::rename_no_replace`; an existing file is never replaced silently, and nothing is replaced by moving it anywhere. The only overwrite allowed is of a backup copy that RustClean itself wrote and recorded in its manifest. Backup and restore never delete user files, never follow symlinks in a source, and never run through `core::Cleaner`. Sensitive, key, credential, database and VM-disk files are excluded from a backup unless the user opts in to that item.** (Crate `backup`. Rule 1 is not weakened: the only thing it removes is its own prefixed temporary files, which are RustClean's, not user data.)
+12. **Backup state never changes a cleanup classification and never makes a file safe to remove. `core`, `Scanner`, classifiers and cleanup modules must not read backup state, and the cleanup UI must not mention it as a reason to delete. Any change to this needs explicit maintainer sign-off.** (Two tests in `crates/app/src/backup_flow_tests.rs` check this. One reads every `crates/*/Cargo.toml` and fails if any crate other than `app` lists `rustclean-backup`. The other reads every `.rs` file of core, safety, junk, browser, storage, apps, duplicates and containers, including `examples/` and `tests/`, and fails if any contains the word "backup" in any case, apart from an explicit allow-list in the test (Terraform's `.tfstate.backup` credential pattern). They do not check what the app's cleanup pages say.)
 
 **Check new rules against a real machine before you trust them.** On the
 first real run, three rules that looked fine in fixtures turned out to be
@@ -72,15 +79,16 @@ Before shipping a new location or rule, run the matching read-only example
 
 | Crate | Responsibility |
 |---|---|
-| `crates/safety` | `platform.rs` (OS-specific paths, protected lists and file helpers), protected paths, `PathValidator`, Trash and quarantine (restore, purge) |
+| `crates/safety` | `platform.rs` (OS-specific paths, protected lists and file helpers), protected paths, `content_guard.rs` (database, VM, Git and credential file patterns), `PathValidator`, Trash and quarantine (restore, purge) |
 | `crates/core` | `Scanner` (read-only), classifiers, `CleanupPlan` → `ApprovedPlan`, `Cleaner`, operation log and its read-only reader (`oplog_reader`), the `CleanupModule` trait |
-| `crates/browser` | Chrome detection, cache targets, protected-data classifier |
+| `crates/browser` | Chromium-family browsers: one `BrowserSpec` table (Chrome verified; Edge, Brave, Vivaldi, Chromium, Arc unverified, Review-only), detection, cache targets, shared protected-data classifier |
 | `crates/junk` | Junk Cleaner, App Caches, Developer Cleaner, running-app detection |
 | `crates/storage` | Read-only Storage overview and folder explorer, Large Files, `DataFileClassifier`, personal-folder roots |
 | `crates/monitor` | Read-only memory sampler and identity-checked polite macOS app quit (contains its own `cfg`-gated OS code) |
 | `crates/duplicates` | Duplicate Finder (size → partial → full BLAKE3) |
 | `crates/apps` | Installed-app detection, App Leftovers (+ `SensitiveClassifier`) |
 | `crates/containers` | Docker via `bollard`; Tokio stays inside this crate |
+| `crates/backup` | Local backup, verify and restore (no network): selection store, manifest, path validator, backup and restore runs, sensitive-item list, `volumes.rs` (suggested drives; a convenience only). Depends on `safety` and `core`, never on feature crates, and no cleanup crate may depend on it (rule 12) |
 | `crates/security` | Read-only persistence and running-process audits, bounded local file scan, and system protection status (OS-specific audit code, such as Windows Run keys and macOS launchd, lives here behind `cfg`, not in `platform.rs`); writes only its own state (`store.rs`: baseline, ignore list and timeline under the app data folder) |
 | `crates/app` | The `rustclean` binary: egui UI, pages, theme, widgets, screenshot tests |
 | `scripts/release.sh` | Builds `dist/` packages (macOS `.dmg`, Windows `.zip`) |
@@ -112,6 +120,7 @@ cargo run -p rustclean-containers --example docker_dry_run
 cargo run -p rustclean-security --example persistence_audit
 cargo run -p rustclean-security --example protection_status
 cargo run -p rustclean-security --example running_audit
+cargo run -p rustclean-backup --example backup_dry_run -- <folder>   # read-only: drives and a backup plan as counts; writes nothing
 cargo run -p rustclean-security --example security_report   # every detection by rule ID; add a folder in $HOME to check its files
 
 # Real end-to-end Trash check: moves ONE file it creates itself to your Trash
@@ -133,7 +142,9 @@ and only after raising `rust-version`. Windows release builds need
 2. `prepare_scan` returns a `ScanSpec`: targets (with `min_size`,
    `skip_dirs`, `extensions`, `max_depth` and `review_if_newer_than` as
    needed), an optional domain classifier, and an optional `post_process`.
-   Remember rule 4: they may only make things stricter.
+   Remember rule 4: they may only make things stricter. You do not need to
+   add the data-file or credential checks: `BaseClassifier` applies
+   `safety::content_guard` to every scan (rule 6).
 3. Get paths from `safety::platform` (`user_cache_dir`, `local_app_data`,
    …), not hard-coded `~/Library`. Mark a location `None` on platforms where
    it doesn't apply.

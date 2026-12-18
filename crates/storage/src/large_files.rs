@@ -54,63 +54,7 @@ pub fn personal_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// File extensions of live databases.
-const DB_EXTENSIONS: &[&str] = &[
-    "sqlite",
-    "sqlite3",
-    "sqlite-wal",
-    "sqlite-shm",
-    "db",
-    "db-wal",
-    "db-shm",
-    "wt",
-    "ldb",
-    "mdb",
-    "ibd",
-    "frm",
-    "myd",
-    "myi",
-    "realm",
-    "lmdb",
-    "rdb",
-    "aof",
-];
-
-/// Virtual-machine disks (often in use by a running VM).
-const VM_EXTENSIONS: &[&str] = &["vmdk", "vdi", "qcow2", "vhd", "vhdx", "hdd", "utm", "raw"];
-
-/// Path components that indicate database or VCS internals.
-const DATA_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", "journal", "pg_wal", "base", "data/db",
-];
-
-/// Why a file must never be offered for removal, if it looks like part of a
-/// database, a VM disk or version-control internals.
-pub fn data_file_reason(path: &Path) -> Option<&'static str> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if name.starts_with("wiredtiger") || DB_EXTENSIONS.contains(&ext.as_str()) {
-        return Some("database file: removing it can corrupt the database");
-    }
-    if VM_EXTENSIONS.contains(&ext.as_str()) {
-        return Some("virtual machine disk: may be in use by a VM");
-    }
-    let s = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    if path.components().any(|c| {
-        let c = c.as_os_str().to_string_lossy().to_lowercase();
-        DATA_DIRS.contains(&c.as_str()) || c == "pg_version"
-    }) || s.contains("/data/db/")
-    {
-        return Some("part of a database or version-control store");
-    }
-    None
-}
+pub use rustclean_safety::content_guard::data_file_reason;
 
 /// Protects database, VM and version-control files in personal folders.
 pub struct DataFileClassifier;
@@ -289,23 +233,15 @@ mod data_file_tests {
     use super::*;
 
     #[test]
-    fn databases_vms_and_git_are_recognised() {
-        for p in [
-            "/h/OrbStack/docker/volumes/x/journal/WiredTigerPreplog.0000000001",
-            "/h/app/data/db/collection-0.wt",
-            "/h/app/dev.sqlite3",
-            "/h/vm/disk.qcow2",
-            "/h/proj/.git/objects/pack/pack-1.pack",
-            "/h/pg/base/16384/1259",
-        ] {
-            assert!(data_file_reason(Path::new(p)).is_some(), "{p}");
-        }
-        for p in [
-            "/h/Downloads/movie.mp4",
-            "/h/proj/assets/logo.png",
-            "/h/Downloads/setup.dmg",
-        ] {
-            assert!(data_file_reason(Path::new(p)).is_none(), "{p}");
-        }
+    fn public_names_still_classify_data_files() {
+        let t = ScanTarget::new("Large files", PathBuf::from("/h"), SafetyClass::Review);
+        assert_eq!(
+            DataFileClassifier
+                .classify(Path::new("/h/app/dev.sqlite3"), false, &t)
+                .class,
+            SafetyClass::Protected
+        );
+        assert!(data_file_reason(Path::new("/h/proj/.git/objects/x")).is_some());
+        assert!(data_file_reason(Path::new("/h/Downloads/movie.mp4")).is_none());
     }
 }

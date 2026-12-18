@@ -3,6 +3,7 @@
 
 - [ApprovedPlan (and CleanupPlan)](approved-plan.md) (verified)
 - [Cleaner](cleaner.md) (verified)
+- [Content guard](content-guard.md) (verified)
 - [OperationLog (and its reader)](operation-log.md) (verified)
 - [PathValidator](path-validator.md) (verified)
 - [ProtectionRules](protection-rules.md) (verified)

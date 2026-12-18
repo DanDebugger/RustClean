@@ -7,6 +7,9 @@
 mod activity;
 mod antivirus_page;
 mod app;
+#[cfg(test)]
+mod backup_flow_tests;
+mod backup_page;
 mod components;
 mod dashboard;
 mod docker_page;

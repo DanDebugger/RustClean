@@ -76,12 +76,7 @@ impl ScanPage {
         let Some(state) = &mut self.confirm else {
             return;
         };
-        let selected = r
-            .candidates
-            .iter()
-            .zip(&self.selected)
-            .filter(|(_, s)| **s)
-            .map(|(c, _)| c);
+        let selected = app_scope::scoped_selection(r, &self.selected, self.app_scope.as_ref());
         let plan = CleanupPlan::from_selection(selected, state.plan.method, false);
         if plan.items().is_empty() {
             self.confirm = None;
@@ -95,17 +90,12 @@ impl ScanPage {
     /// Opens the confirmation dialog for the current selection.
     pub fn open_confirm(&mut self) {
         let Some(r) = &self.report else { return };
-        let selected = r
-            .candidates
-            .iter()
-            .zip(&self.selected)
-            .filter(|(_, s)| **s)
-            .map(|(c, _)| c);
+        let selected = app_scope::scoped_selection(r, &self.selected, self.app_scope.as_ref());
         let plan = CleanupPlan::from_selection(selected, self.method, false);
         if plan.items().is_empty() {
             return;
         }
-        self.active_warning = self.module.active_warning();
+        self.active_warning = self.module.active_warning_for(plan.items());
         self.last_warning_check = Some(Instant::now());
         self.result = None;
         self.confirm = Some(ConfirmState {
@@ -356,15 +346,26 @@ impl ScanPage {
         };
         state.plan.dry_run = simulate;
         self.error = None;
-        // Re-check right before acting: the condition may have appeared
-        // since the dialog opened.
-        if !state.plan.dry_run && !state.warning_ack {
-            let now = self.module.active_warning();
+        // Re-check right before acting, for the files of this plan: the
+        // owning app may have started since the dialog opened, or the poll
+        // may not have run yet. A warning the user has not acknowledged in
+        // exactly this form (new, or different text) keeps the dialog open
+        // and needs a fresh "Clean anyway". This is a point-in-time check: an
+        // app can still start before a file moves, which is why the cleaner
+        // validates every file again.
+        if !state.plan.dry_run {
+            let now = self.module.active_warning_for(state.plan.items());
             self.last_warning_check = Some(Instant::now());
-            if now.is_some() {
-                self.active_warning = now;
-                self.confirm = Some(state);
-                return;
+            if let Some(text) = now {
+                let acked = state.warning_ack && self.active_warning.as_ref() == Some(&text);
+                if !acked {
+                    self.active_warning = Some(text);
+                    state.warning_ack = false;
+                    self.confirm = Some(state);
+                    return;
+                }
+            } else {
+                self.active_warning = None;
             }
         }
         let left = self.drop_sets_without_kept_copy(&mut state.plan);

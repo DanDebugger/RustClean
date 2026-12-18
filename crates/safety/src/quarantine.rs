@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ProtectionRules, platform};
+use crate::{ProtectionRules, platform, starts_with_ci};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RemovalMethod {
@@ -155,7 +155,20 @@ impl Remover for QuarantineRemover {
     }
 
     fn remove(&self, path: &Path) -> Result<Option<PathBuf>, RemovalError> {
+        self.remove_inner(path, &mut || {})
+    }
+}
+
+impl QuarantineRemover {
+    /// `before_rollback` runs just before a failed manifest write is undone;
+    /// tests use it to occupy the original path deterministically.
+    fn remove_inner(
+        &self,
+        path: &Path,
+        before_rollback: &mut dyn FnMut(),
+    ) -> Result<Option<PathBuf>, RemovalError> {
         let dest = self.destination_for(path);
+        // Fast path; the no-replace move below is the real guard.
         if fs::symlink_metadata(&dest).is_ok() {
             return Err(RemovalError::QuarantineCollision(dest));
         }
@@ -167,12 +180,10 @@ impl Remover for QuarantineRemover {
         // Hold the manifest lock across the move so the manifest never lags
         // behind what is actually in quarantine.
         let mut manifest = self.manifest.lock().unwrap_or_else(|p| p.into_inner());
-        fs::rename(path, &dest).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::CrossesDevices {
-                RemovalError::CrossDevice
-            } else {
-                RemovalError::Io(e)
-            }
+        platform::rename_no_replace(path, &dest).map_err(|e| match e.kind() {
+            std::io::ErrorKind::CrossesDevices => RemovalError::CrossDevice,
+            std::io::ErrorKind::AlreadyExists => RemovalError::QuarantineCollision(dest.clone()),
+            _ => RemovalError::Io(e),
         })?;
         let entry = ManifestEntry {
             original: path.to_path_buf(),
@@ -191,7 +202,21 @@ impl Remover for QuarantineRemover {
         {
             // Without a manifest entry the file could not be restored by
             // RustClean; undo the move rather than orphan it.
-            let _ = fs::rename(&dest, path);
+            // Never replace: if something took the original path meanwhile,
+            // the file stays in quarantine (unrecorded) and is reported.
+            before_rollback();
+            if let Err(undo) = platform::rename_no_replace(&dest, path) {
+                tracing::warn!(
+                    "could not undo quarantine move {} -> {}: {undo}",
+                    path.display(),
+                    dest.display()
+                );
+                return Err(RemovalError::Io(std::io::Error::other(format!(
+                    "manifest write failed ({e}) and the file could not be put back ({undo}); \
+                     it remains at {}",
+                    dest.display()
+                ))));
+            }
             return Err(RemovalError::Io(e));
         }
         Ok(Some(dest))
@@ -218,6 +243,75 @@ pub struct RestoreReport {
 pub fn restore_quarantine(
     session_dir: &Path,
     rules: &ProtectionRules,
+) -> std::io::Result<RestoreReport> {
+    restore_inner(session_dir, rules, &mut |_| {})
+}
+
+/// Resolves `parent` through its nearest existing ancestor (following
+/// symlinks) and re-appends the not-yet-existing tail, without creating
+/// anything.
+fn resolve_through_existing(parent: &Path) -> std::io::Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = parent;
+    loop {
+        match platform::canonicalize(cur) {
+            Ok(mut resolved) => {
+                resolved.extend(tail.iter().rev());
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(up)) = (cur.file_name(), cur.parent()) else {
+                    return Err(e);
+                };
+                tail.push(name.to_owned());
+                cur = up;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Walks the directories strictly below `home` on the way to `parent`, from
+/// the top and without following links, up to the deepest one that exists.
+/// Returns the first one that is a symlink.
+///
+/// Links at or above `home` (such as macOS `/var` -> `/private/var`) are not
+/// examined: they are part of how the user's home is reached, not something a
+/// later change inside the home can introduce. A `parent` outside `home` is
+/// not examined either.
+fn link_below_home(home: &Path, parent: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !starts_with_ci(parent, home) {
+        return Ok(None);
+    }
+    // Walk `parent`'s own components, not `home` plus the rest: the prefix
+    // matched ignoring case, and on a case-sensitive file system `home`'s
+    // spelling could name a different folder from the one the restore will
+    // write into.
+    let skip = home.components().count();
+    let mut cur = PathBuf::new();
+    for (i, component) in parent.components().enumerate() {
+        cur.push(component);
+        if i < skip {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Ok(Some(cur)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+const LINK_ON_PATH: &str = "a folder on its path is now a link";
+
+/// `before_move` runs with the original path right before the no-replace
+/// move; tests use it to create a file in that window.
+fn restore_inner(
+    session_dir: &Path,
+    rules: &ProtectionRules,
+    before_move: &mut dyn FnMut(&Path),
 ) -> std::io::Result<RestoreReport> {
     let file = fs::File::open(session_dir.join(MANIFEST))?;
     let mut report = RestoreReport::default();
@@ -276,13 +370,79 @@ pub fn restore_quarantine(
             report.conflicts.push(entry.original);
             continue;
         }
-        let result = entry
-            .original
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::rename(&entry.quarantined, &entry.original));
-        match result {
+        let (Some(parent), Some(name)) = (entry.original.parent(), entry.original.file_name())
+        else {
+            report
+                .failed
+                .push((entry.original, "original path has no parent or name".into()));
+            continue;
+        };
+        // Refuse before creating anything if a folder on the way (inside the
+        // home) has become a link: restoring would write somewhere the user
+        // never had this file. The item stays in quarantine.
+        match link_below_home(rules.home(), parent) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                report.failed.push((entry.original, LINK_ON_PATH.into()));
+                continue;
+            }
+            Err(e) => {
+                report.failed.push((entry.original, e.to_string()));
+                continue;
+            }
+        }
+        // A symlinked ancestor can lead into a protected folder even though
+        // the lexical path does not. Check where the path really resolves
+        // before creating anything, and again once the parent exists.
+        let protected = |dir: &Path| rules.protection_reason(&dir.join(name));
+        match resolve_through_existing(parent) {
+            Ok(resolved) => {
+                if let Some(reason) = protected(&resolved) {
+                    report
+                        .failed
+                        .push((entry.original, format!("refused: protected ({reason})")));
+                    continue;
+                }
+            }
+            Err(e) => {
+                report.failed.push((entry.original, e.to_string()));
+                continue;
+            }
+        }
+        let canonical_parent =
+            match fs::create_dir_all(parent).and_then(|()| platform::canonicalize(parent)) {
+                Ok(p) => p,
+                Err(e) => {
+                    report.failed.push((entry.original, e.to_string()));
+                    continue;
+                }
+            };
+        if let Some(reason) = protected(&canonical_parent) {
+            report
+                .failed
+                .push((entry.original, format!("refused: protected ({reason})")));
+            continue;
+        }
+        let target = canonical_parent.join(name);
+        before_move(&entry.original);
+        // Narrow the window for a folder swapped for a link since the first
+        // check.
+        match link_below_home(rules.home(), parent) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                report.failed.push((entry.original, LINK_ON_PATH.into()));
+                continue;
+            }
+            Err(e) => {
+                report.failed.push((entry.original, e.to_string()));
+                continue;
+            }
+        }
+        match platform::rename_no_replace(&entry.quarantined, &target) {
             Ok(()) => report.restored.push(entry.original),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                report.conflicts.push(entry.original);
+            }
             Err(e) => report.failed.push((entry.original, e.to_string())),
         }
     }
@@ -389,6 +549,92 @@ mod tests {
     }
 
     #[test]
+    fn restore_race_does_not_overwrite_file_created_before_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap();
+        let file = base.join("blob");
+        fs::write(&file, b"old").unwrap();
+        let q = QuarantineRemover::open(base.join("q")).unwrap();
+        let dest = q.remove(&file).unwrap().unwrap();
+
+        let report = restore_inner(q.session_dir(), &rules(&base), &mut |orig| {
+            fs::write(orig, b"new").unwrap();
+        })
+        .unwrap();
+        assert_eq!(report.conflicts, vec![file.clone()], "{report:?}");
+        assert!(report.restored.is_empty() && report.failed.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_into_protected_folder_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap();
+        let ssh = base.join("home/.ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        std::os::unix::fs::symlink(&ssh, base.join("link")).unwrap();
+        let original = base.join("link/sub/file");
+
+        let session = base.join("q");
+        let q = QuarantineRemover::open(session.clone()).unwrap();
+        let payload = session.join("files/payload");
+        fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        fs::write(&payload, b"x").unwrap();
+        let entry = ManifestEntry {
+            original: original.clone(),
+            quarantined: payload.clone(),
+            size: 1,
+            quarantined_at_unix: 0,
+        };
+        writeln!(
+            q.manifest.lock().unwrap(),
+            "{}",
+            serde_json::to_string(&entry).unwrap()
+        )
+        .unwrap();
+
+        let report = restore_quarantine(&session, &rules(&base)).unwrap();
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(report.failed[0].1.contains("protected"), "{report:?}");
+        assert_eq!(fs::read_dir(&ssh).unwrap().count(), 0, "wrote into .ssh");
+        assert!(payload.exists());
+    }
+
+    #[test]
+    fn rollback_never_replaces_file_created_at_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap();
+        let file = base.join("blob");
+        fs::write(&file, b"old").unwrap();
+        let q = QuarantineRemover::open(base.join("q")).unwrap();
+        // Make the manifest write fail so the move is rolled back.
+        *q.manifest.lock().unwrap() = fs::File::open(q.session_dir().join(MANIFEST)).unwrap();
+
+        let err = q
+            .remove_inner(&file, &mut || fs::write(&file, b"new").unwrap())
+            .unwrap_err();
+        assert!(matches!(err, RemovalError::Io(_)), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        let dest = q.destination_for(&file);
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+    }
+
+    #[test]
+    fn rollback_restores_when_original_is_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap();
+        let file = base.join("blob");
+        fs::write(&file, b"old").unwrap();
+        let q = QuarantineRemover::open(base.join("q")).unwrap();
+        *q.manifest.lock().unwrap() = fs::File::open(q.session_dir().join(MANIFEST)).unwrap();
+        assert!(q.remove(&file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+    }
+
+    #[test]
     fn quarantine_refuses_collision() {
         let tmp = tempfile::tempdir().unwrap();
         let base = platform::canonicalize(tmp.path()).unwrap();
@@ -402,6 +648,568 @@ mod tests {
             Err(RemovalError::QuarantineCollision(_))
         ));
         assert!(file.exists());
+    }
+
+    // ---- restore / quarantine edge cases ----
+
+    /// Appends a manifest entry for `original` whose payload holds `content`.
+    fn inject(q: &QuarantineRemover, original: &Path, tag: &str, content: &[u8]) -> PathBuf {
+        let payload = q.session_dir().join("files").join(format!("payload-{tag}"));
+        fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        fs::write(&payload, content).unwrap();
+        let entry = ManifestEntry {
+            original: original.to_path_buf(),
+            quarantined: payload.clone(),
+            size: content.len() as u64,
+            quarantined_at_unix: 0,
+        };
+        writeln!(
+            q.manifest.lock().unwrap(),
+            "{}",
+            serde_json::to_string(&entry).unwrap()
+        )
+        .unwrap();
+        payload
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, QuarantineRemover) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = platform::canonicalize(tmp.path()).unwrap();
+        let q = QuarantineRemover::open(base.join("q")).unwrap();
+        (tmp, base, q)
+    }
+
+    #[test]
+    fn restore_onto_directory_is_a_conflict_before_move() {
+        let (_t, base, q) = setup();
+        let original = base.join("thing");
+        let payload = inject(&q, &original, "a", b"data");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("inner"), b"keep").unwrap();
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert!(r.restored.is_empty() && r.failed.is_empty());
+        assert_eq!(fs::read(original.join("inner")).unwrap(), b"keep");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[test]
+    fn restore_directory_appearing_in_race_window_is_a_conflict() {
+        let (_t, base, q) = setup();
+        let original = base.join("thing");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_inner(q.session_dir(), &rules(&base), &mut |o| {
+            fs::create_dir(o).unwrap();
+            fs::write(o.join("inner"), b"keep").unwrap();
+        })
+        .unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert!(r.restored.is_empty() && r.failed.is_empty());
+        assert_eq!(fs::read(original.join("inner")).unwrap(), b"keep");
+        assert!(!original.join("payload-a").exists());
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_onto_dangling_symlink_is_kept() {
+        let (_t, base, q) = setup();
+        let original = base.join("link");
+        let payload = inject(&q, &original, "a", b"data");
+        std::os::unix::fs::symlink(base.join("nowhere"), &original).unwrap();
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read_link(&original).unwrap(), base.join("nowhere"));
+        assert!(!base.join("nowhere").exists(), "wrote through the symlink");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_dangling_symlink_in_race_window_is_kept() {
+        let (_t, base, q) = setup();
+        let original = base.join("link");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_inner(q.session_dir(), &rules(&base), &mut |o| {
+            std::os::unix::fs::symlink(base.join("nowhere"), o).unwrap();
+        })
+        .unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read_link(&original).unwrap(), base.join("nowhere"));
+        assert!(!base.join("nowhere").exists(), "wrote through the symlink");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_symlink_to_existing_file_in_race_window_is_not_followed() {
+        let (_t, base, q) = setup();
+        let original = base.join("link");
+        let victim = base.join("victim");
+        fs::write(&victim, b"precious").unwrap();
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_inner(q.session_dir(), &rules(&base), &mut |o| {
+            std::os::unix::fs::symlink(&victim, o).unwrap();
+        })
+        .unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(fs::read_link(&original).unwrap(), victim);
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    /// A folder under home that became a link to another unprotected folder
+    /// after the cleanup: restore refuses, creates nothing and keeps the item.
+    #[cfg(unix)]
+    #[test]
+    fn restore_through_symlinked_ancestor_to_unprotected_folder_is_refused() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
+        let original = home.join("link/sub/file");
+        let payload = inject(&q, &original, "a", b"data");
+        let manifest_before = fs::read(q.session_dir().join(MANIFEST)).unwrap();
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert!(r.restored.is_empty() && r.conflicts.is_empty(), "{r:?}");
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(r.failed[0].1, LINK_ON_PATH);
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "wrote through link"
+        );
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+        assert_eq!(
+            fs::read(q.session_dir().join(MANIFEST)).unwrap(),
+            manifest_before
+        );
+    }
+
+    /// The real flow: quarantine a file, then swap its folder for a link.
+    #[cfg(unix)]
+    #[test]
+    fn folder_replaced_by_link_after_quarantine_is_refused() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(home.join("proj/sub")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let file = home.join("proj/sub/file");
+        fs::write(&file, b"data").unwrap();
+        let dest = q.remove(&file).unwrap().unwrap();
+        fs::rename(home.join("proj"), home.join("proj_old")).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("proj")).unwrap();
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert!(r.restored.is_empty(), "{r:?}");
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+    }
+
+    /// Same, but the swap happens after the first check (race window).
+    #[cfg(unix)]
+    #[test]
+    fn folder_replaced_by_link_in_race_window_is_refused() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(home.join("proj")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let file = home.join("proj/file");
+        fs::write(&file, b"data").unwrap();
+        let dest = q.remove(&file).unwrap().unwrap();
+        let r = restore_inner(q.session_dir(), &rules(&base), &mut |_| {
+            fs::rename(home.join("proj"), home.join("proj_old")).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join("proj")).unwrap();
+        })
+        .unwrap();
+        assert!(r.restored.is_empty(), "{r:?}");
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+    }
+
+    /// A link above home (like macOS /var -> /private/var) is fine. The other
+    /// fixtures already reach their paths through that macOS link only before
+    /// canonicalising, so this builds one explicitly.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_above_home_still_restores() {
+        let (_t, base, q) = setup();
+        fs::create_dir_all(base.join("real/home/proj")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("via")).unwrap();
+        let home = base.join("via/home");
+        let original = home.join("proj/file");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &ProtectionRules::for_home(&home)).unwrap();
+        assert_eq!(r.restored, vec![original], "{r:?}");
+        assert_eq!(fs::read(base.join("real/home/proj/file")).unwrap(), b"data");
+        assert!(!payload.exists());
+    }
+
+    /// Home itself being a link (reached as `~` through it) is fine.
+    #[cfg(unix)]
+    #[test]
+    fn home_itself_a_symlink_still_restores() {
+        let (_t, base, q) = setup();
+        fs::create_dir_all(base.join("real_home/proj")).unwrap();
+        std::os::unix::fs::symlink(base.join("real_home"), base.join("home")).unwrap();
+        let original = base.join("home/proj/file");
+        inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.restored, vec![original], "{r:?}");
+        assert_eq!(fs::read(base.join("real_home/proj/file")).unwrap(), b"data");
+    }
+
+    /// Restores one injected entry and asserts it was refused for a link,
+    /// that nothing was created at `outside`, and that the item is kept.
+    #[cfg(unix)]
+    fn assert_link_refused(
+        q: &QuarantineRemover,
+        rules: &ProtectionRules,
+        original: &Path,
+        outside: &Path,
+    ) {
+        let payload = inject(q, original, "a", b"data");
+        let manifest_before = fs::read(q.session_dir().join(MANIFEST)).unwrap();
+        let r = restore_quarantine(q.session_dir(), rules).unwrap();
+        assert!(r.restored.is_empty() && r.conflicts.is_empty(), "{r:?}");
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert!(
+            r.failed[0].1 == LINK_ON_PATH || r.failed[0].1.contains("protected"),
+            "{r:?}"
+        );
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0, "wrote through");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+        assert_eq!(
+            fs::read(q.session_dir().join(MANIFEST)).unwrap(),
+            manifest_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_at_depth_one_two_and_deepest_existing_is_refused() {
+        for (link_rel, original_rel) in [
+            ("l1", "l1/a/b/c/file"),
+            ("a/l2", "a/l2/b/c/file"),
+            ("a/b/c/deep", "a/b/c/deep/file"),
+        ] {
+            let (_t, base, q) = setup();
+            let home = base.join("home");
+            let outside = base.join("outside");
+            fs::create_dir_all(home.join("a/b/c")).unwrap();
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join(link_rel)).unwrap();
+            let original = home.join(original_rel);
+            assert_link_refused(&q, &rules(&base), &original, &outside);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_that_is_the_parent_itself_is_refused() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("parent")).unwrap();
+        assert_link_refused(&q, &rules(&base), &home.join("parent/file"), &outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_as_ancestor_is_refused_and_target_not_created() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), home.join("dangle")).unwrap();
+        let original = home.join("dangle/sub/file");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(r.failed[0].1, LINK_ON_PATH, "{r:?}");
+        assert!(
+            !base.join("nowhere").exists(),
+            "created through dangling link"
+        );
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_to_protected_folder_below_home_is_failed_and_creates_nothing() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        std::os::unix::fs::symlink(&ssh, home.join("proj")).unwrap();
+        assert_link_refused(&q, &rules(&base), &home.join("proj/new/file"), &ssh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_folders_below_home_with_link_sibling_still_restore() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        fs::create_dir_all(home.join("a")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), home.join("sib")).unwrap();
+        let original = home.join("a/new/file");
+        inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.restored, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read(&original).unwrap(), b"data");
+    }
+
+    /// Original outside home: the link walk does not apply (documented), the
+    /// protection check still does, and nothing panics.
+    #[cfg(unix)]
+    #[test]
+    fn original_outside_home_skips_link_walk_but_keeps_protection() {
+        let (_t, base, q) = setup();
+        let outside = base.join("outside");
+        fs::create_dir_all(base.join("home")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
+        assert_eq!(
+            link_below_home(&base.join("home"), &base.join("link/sub")).unwrap(),
+            None
+        );
+        // Relative-looking and root parents must not panic.
+        assert_eq!(
+            link_below_home(&base.join("home"), Path::new("/")).unwrap(),
+            None
+        );
+        // Protected target still refused.
+        let home = base.join("home");
+        let original = home.join(".ssh/x");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        let payload = inject(&q, &original, "p", b"d");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert!(
+            r.failed.iter().any(|(_, m)| m.contains("protected")),
+            "{r:?}"
+        );
+        assert!(payload.exists());
+        // Outside home and not protected: restores (current documented behaviour).
+        let o2 = base.join("plain/file");
+        inject(&q, &o2, "q", b"d2");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert!(r.restored.contains(&o2), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_with_trailing_slash_still_detects_link() {
+        let (_t, base, q) = setup();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
+        let slashed = PathBuf::from(format!("{}/", home.display()));
+        assert_link_refused(
+            &q,
+            &ProtectionRules::for_home(&slashed),
+            &home.join("link/file"),
+            &outside,
+        );
+    }
+
+    /// On a case-insensitive volume the configured home may differ in case
+    /// from the manifest's path; the link check must not be skipped.
+    #[cfg(unix)]
+    #[test]
+    fn home_case_mismatch_does_not_skip_link_check() {
+        let (_t, base, q) = setup();
+        fs::write(base.join("probe"), b"").unwrap();
+        if !base.join("PROBE").exists() {
+            eprintln!("skipped: volume is case-sensitive");
+            return;
+        }
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
+        // Rules say HOME, manifest says home.
+        let r = ProtectionRules::for_home(base.join("HOME"));
+        assert_link_refused(&q, &r, &home.join("link/file"), &outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_case_mismatch_other_direction_does_not_skip_link_check() {
+        let (_t, base, q) = setup();
+        fs::write(base.join("probe"), b"").unwrap();
+        if !base.join("PROBE").exists() {
+            eprintln!("skipped: volume is case-sensitive");
+            return;
+        }
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
+        // Manifest says HOME/LINK/file, rules say home.
+        let r = rules(&base);
+        assert_link_refused(&q, &r, &base.join("HOME/LINK/file"), &outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_overwrite_through_symlinked_ancestor() {
+        let (_t, base, q) = setup();
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file"), b"existing").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
+        let original = base.join("link/file");
+        inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.conflicts, vec![original], "{r:?}");
+        assert_eq!(fs::read(outside.join("file")).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn restore_with_missing_quarantined_copy_is_reported_missing() {
+        let (_t, base, q) = setup();
+        let original = base.join("gone");
+        let payload = inject(&q, &original, "a", b"data");
+        fs::remove_file(&payload).unwrap();
+        let before = fs::read(q.session_dir().join(MANIFEST)).unwrap();
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.missing, vec![original.clone()], "{r:?}");
+        assert!(r.restored.is_empty() && r.failed.is_empty() && r.conflicts.is_empty());
+        assert!(!original.exists());
+        assert_eq!(fs::read(q.session_dir().join(MANIFEST)).unwrap(), before);
+    }
+
+    #[test]
+    fn two_entries_for_same_original_second_conflicts() {
+        let (_t, base, q) = setup();
+        let original = base.join("dup");
+        let p1 = inject(&q, &original, "a", b"first");
+        let p2 = inject(&q, &original, "b", b"second");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.restored, vec![original.clone()], "{r:?}");
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read(&original).unwrap(), b"first");
+        assert!(!p1.exists());
+        assert_eq!(fs::read(&p2).unwrap(), b"second");
+    }
+
+    /// Only meaningful on a case-insensitive volume (default APFS); skipped
+    /// (returns early) elsewhere.
+    #[test]
+    fn restore_case_insensitive_collision_is_a_conflict() {
+        let (_t, base, q) = setup();
+        fs::write(base.join("probe"), b"").unwrap();
+        if !base.join("PROBE").exists() {
+            eprintln!("skipped: volume is case-sensitive");
+            return;
+        }
+        fs::write(base.join("a.txt"), b"existing").unwrap();
+        let original = base.join("A.txt");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.conflicts, vec![original.clone()], "{r:?}");
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"existing");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[test]
+    fn restore_case_insensitive_race_is_a_conflict() {
+        let (_t, base, q) = setup();
+        fs::write(base.join("probe"), b"").unwrap();
+        if !base.join("PROBE").exists() {
+            eprintln!("skipped: volume is case-sensitive");
+            return;
+        }
+        let original = base.join("A.txt");
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_inner(q.session_dir(), &rules(&base), &mut |_| {
+            fs::write(base.join("a.txt"), b"existing").unwrap();
+        })
+        .unwrap();
+        assert_eq!(r.conflicts, vec![original], "{r:?}");
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"existing");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    /// NFC original vs NFD file on disk. Only meaningful where the volume
+    /// treats the two as the same name (APFS/HFS+); skipped elsewhere.
+    #[test]
+    fn restore_unicode_normalisation_collision_is_a_conflict() {
+        let (_t, base, q) = setup();
+        let nfd = "Jose\u{301}.txt";
+        let nfc = "Jos\u{e9}.txt";
+        fs::write(base.join(nfd), b"existing").unwrap();
+        if fs::symlink_metadata(base.join(nfc)).is_err() {
+            eprintln!("skipped: volume doesn't fold Unicode normal forms");
+            return;
+        }
+        let original = base.join(nfc);
+        let payload = inject(&q, &original, "a", b"data");
+        let r = restore_quarantine(q.session_dir(), &rules(&base)).unwrap();
+        assert_eq!(r.conflicts, vec![original], "{r:?}");
+        assert_eq!(fs::read(base.join(nfd)).unwrap(), b"existing");
+        assert_eq!(fs::read(&payload).unwrap(), b"data");
+    }
+
+    #[test]
+    fn quarantine_collision_with_directory_or_symlink_at_destination() {
+        let (_t, base, q) = setup();
+        let file = base.join("blob");
+        fs::write(&file, b"live").unwrap();
+        let dest = q.destination_for(&file);
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("inner"), b"old").unwrap();
+        assert!(matches!(
+            q.remove(&file),
+            Err(RemovalError::QuarantineCollision(_))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), b"live");
+        assert_eq!(fs::read(dest.join("inner")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn platform_no_replace_maps_to_quarantine_collision_kind() {
+        // The move helper itself must report AlreadyExists for a destination
+        // that appears after the pre-check; remove() maps that kind to
+        // QuarantineCollision. Exercised directly because the window cannot
+        // be injected deterministically from a test.
+        let (_t, base, q) = setup();
+        let file = base.join("blob");
+        fs::write(&file, b"live").unwrap();
+        let dest = q.destination_for(&file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let e = platform::rename_no_replace(&file, &dest).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file).unwrap(), b"live");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[test]
+    fn rollback_never_replaces_directory_created_at_original() {
+        let (_t, base, q) = setup();
+        let file = base.join("blob");
+        fs::write(&file, b"old").unwrap();
+        *q.manifest.lock().unwrap() = fs::File::open(q.session_dir().join(MANIFEST)).unwrap();
+        let err = q
+            .remove_inner(&file, &mut || {
+                fs::create_dir(&file).unwrap();
+                fs::write(file.join("inner"), b"keep").unwrap();
+            })
+            .unwrap_err();
+        assert!(matches!(err, RemovalError::Io(_)), "{err:?}");
+        assert_eq!(fs::read(file.join("inner")).unwrap(), b"keep");
+        assert_eq!(fs::read(q.destination_for(&file)).unwrap(), b"old");
     }
 }
 

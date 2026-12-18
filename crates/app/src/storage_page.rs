@@ -1,11 +1,13 @@
 //! Storage: what fills the disk. Read-only: this page measures and links to
 //! the cleaners; it cannot move or delete anything.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::{RichText, Ui};
-use rustclean_browser::ChromeModule;
+use rustclean_apps::InstalledApp;
+use rustclean_browser::detected_modules;
 use rustclean_core::CleanupModule;
 use rustclean_junk::{AppCachesModule, DeveloperModule, JunkModule};
 use rustclean_storage::overview::{self, CategoryRoot, Kind, StorageOverview};
@@ -17,20 +19,61 @@ use crate::components::{
 use crate::dashboard::DiskInfo;
 use crate::jobs::{Job, Poll};
 use crate::navigation::Page;
-use crate::scan_page::StorageScope;
+use crate::scan_page::{CacheEntry, StorageScope};
 use crate::theme::{self, palette, size, space};
 use crate::widgets::{self, Tone, format_bytes};
 
 /// How many entries of a folder are listed.
 const MAX_ROWS: usize = 200;
 
+/// Folders of the cache directory that belong to one installed app: folder
+/// path to that app's bundle ID.
+type CacheOwners = HashMap<PathBuf, String>;
+
+/// The installed app whose cache folder `path` is: a real (not linked)
+/// folder directly inside the user cache directory, named exactly like the
+/// bundle ID of one installed app (ignoring case). Returns that bundle ID.
+/// Name-only folders, orphans, `.ShipIt` and `.helper` folders, two installed
+/// copies of one ID, and every other place give `None`. macOS only.
+pub fn cache_owner(home: &Path, path: &Path, installed: &[InstalledApp]) -> Option<String> {
+    if !cfg!(target_os = "macos")
+        || path.parent()? != rustclean_safety::platform::user_cache_dir(home)
+    {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let real_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if !real_dir {
+        return None;
+    }
+    let mut owners = installed
+        .iter()
+        .filter_map(|a| a.bundle_id.as_deref())
+        .filter(|id| id.eq_ignore_ascii_case(name));
+    let id = owners.next()?;
+    owners.next().is_none().then(|| id.to_string())
+}
+
+/// The cache owners among the listed folders, when `dir` is the cache directory.
+fn owners_in(home: &Path, dir: &Path, sizes: &[FolderSize]) -> CacheOwners {
+    if !cfg!(target_os = "macos") || dir != rustclean_safety::platform::user_cache_dir(home) {
+        return CacheOwners::new();
+    }
+    let installed = rustclean_apps::installed_apps(home);
+    sizes
+        .iter()
+        .filter(|s| s.is_dir)
+        .filter_map(|s| Some((s.path.clone(), cache_owner(home, &s.path, &installed)?)))
+        .collect()
+}
+
 pub struct StoragePage {
     home: PathBuf,
     current: PathBuf,
-    job: Option<Job<Vec<FolderSize>>>,
+    job: Option<Job<(Vec<FolderSize>, CacheOwners)>>,
     sizes: Option<Vec<FolderSize>>,
     /// The listing shown before the running analysis, restored on cancel.
-    previous: Option<(PathBuf, Vec<FolderSize>)>,
+    previous: Option<(PathBuf, Vec<FolderSize>, CacheOwners)>,
     /// Set when the last analysis was cancelled.
     notice: Option<&'static str>,
     /// Set when the last analysis could not run or stopped.
@@ -39,6 +82,12 @@ pub struct StoragePage {
     overview: Option<StorageOverview>,
     explore: bool,
     pub selected_scope: Option<StorageScope>,
+    /// Which listed folders are an installed app's cache (see `cache_owner`).
+    cache_owners: CacheOwners,
+    /// What the "Clear cache…" buttons may do now; set by the app each frame.
+    cache_entry: Option<CacheEntry>,
+    /// The bundle ID whose "Clear cache…" was clicked, taken once.
+    cache_request: Option<String>,
 }
 
 impl StoragePage {
@@ -55,7 +104,25 @@ impl StoragePage {
             overview: None,
             explore: false,
             selected_scope: None,
+            cache_owners: CacheOwners::new(),
+            cache_entry: None,
+            cache_request: None,
         }
+    }
+
+    /// Shows (or hides, with `None`) the "Clear cache…" buttons.
+    pub fn set_cache_entry(&mut self, entry: Option<CacheEntry>) {
+        self.cache_entry = entry;
+    }
+
+    /// The bundle ID of the folder whose "Clear cache…" was clicked.
+    pub fn take_cache_request(&mut self) -> Option<String> {
+        self.cache_request.take()
+    }
+
+    /// Shows a line above the listing, e.g. why a hand-off did not happen.
+    pub fn set_notice(&mut self, notice: &'static str) {
+        self.notice = Some(notice);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -88,11 +155,21 @@ impl StoragePage {
         if self.job.is_some() {
             return;
         }
-        let target = dir.clone();
-        match Job::spawn("storage", ctx.clone(), move |p| folder_sizes(&target, p)) {
+        let (target, home) = (dir.clone(), self.home.clone());
+        // The app list is read here, off the UI thread, once per listing.
+        match Job::spawn("storage", ctx.clone(), move |p| {
+            let sizes = folder_sizes(&target, p);
+            let owners = if p.is_cancelled() {
+                CacheOwners::new()
+            } else {
+                owners_in(&home, &target, &sizes)
+            };
+            (sizes, owners)
+        }) {
             Ok(job) => {
                 let shown = std::mem::replace(&mut self.current, dir);
-                self.previous = self.sizes.take().map(|sizes| (shown, sizes));
+                let owners = std::mem::take(&mut self.cache_owners);
+                self.previous = self.sizes.take().map(|sizes| (shown, sizes, owners));
                 self.notice = None;
                 self.error = None;
                 self.job = Some(job);
@@ -112,11 +189,12 @@ impl StoragePage {
     /// Puts back the listing shown before an analysis that did not finish.
     /// Returns whether there was one.
     fn restore_previous(&mut self) -> bool {
-        let Some((dir, sizes)) = self.previous.take() else {
+        let Some((dir, sizes, owners)) = self.previous.take() else {
             return false;
         };
         self.current = dir;
         self.sizes = Some(sizes);
+        self.cache_owners = owners;
         true
     }
 
@@ -142,13 +220,14 @@ impl StoragePage {
         if let Some(j) = &self.job {
             match j.poll() {
                 Poll::Pending => {}
-                Poll::Done(v) => {
+                Poll::Done((v, owners)) => {
                     // A cancelled analysis under-reports sizes: restore the
                     // previous listing instead.
                     if j.progress.is_cancelled() {
                         let had = self.restore_previous();
                         self.notice = Some(Self::cancelled_notice(had));
                     } else {
+                        self.cache_owners = owners;
                         self.sizes = Some(v);
                     }
                     self.job = None;
@@ -275,8 +354,13 @@ impl StoragePage {
                 "The folder is empty, or its contents could not be read.",
             ),
             Some(sizes) => {
-                if let Some(dir) = folder_list(ui, sizes) {
-                    open = Some(dir);
+                let entry = self.cache_entry;
+                let (dir, request) = folder_list(ui, sizes, &self.cache_owners, entry);
+                if dir.is_some() {
+                    open = dir;
+                }
+                if request.is_some() {
+                    self.cache_request = request;
                 }
             }
         }
@@ -487,12 +571,18 @@ impl StoragePage {
                 Kind::Caches,
             ),
             (Box::new(AppCachesModule::new(home.clone())), Kind::Caches),
-            (Box::new(ChromeModule::new(home.clone())), Kind::Caches),
             (
                 Box::new(DeveloperModule::new(home.clone())),
                 Kind::Developer,
             ),
-        ] {
+        ]
+        // One module per detected browser (Chrome, Edge, Brave, ...).
+        .into_iter()
+        .chain(
+            detected_modules(&home)
+                .into_iter()
+                .map(|m| (Box::new(m) as Box<dyn CleanupModule>, Kind::Caches)),
+        ) {
             roots.extend(
                 module
                     .prepare_scan()
@@ -507,6 +597,33 @@ impl StoragePage {
             Ok(job) => self.overview_job = Some(job),
             Err(e) => self.error = Some(format!("Could not start the analysis: {e}")),
         }
+    }
+
+    /// Acts as if "Clear cache…" was clicked for this app (the click itself
+    /// is covered by the page tests).
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn request_cache_for_test(&mut self, bundle_id: &str) {
+        self.cache_request = Some(bundle_id.to_string());
+    }
+
+    /// The notice on show, if any.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn notice_for_test(&self) -> Option<&'static str> {
+        self.notice
+    }
+
+    /// The explorer at `dir`, with these rows and cache owners.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn explore_at_for_test(
+        &mut self,
+        dir: PathBuf,
+        sizes: Vec<FolderSize>,
+        owners: Vec<(PathBuf, String)>,
+    ) {
+        self.explore = true;
+        self.current = dir;
+        self.sizes = Some(sizes);
+        self.cache_owners = owners.into_iter().collect();
     }
 
     #[cfg(test)]
@@ -617,10 +734,18 @@ fn breakdown_card(ui: &mut Ui, data: &StorageOverview, disk: DiskInfo) {
 }
 
 /// The entries of one folder, largest first. Returns the folder to open.
-fn folder_list(ui: &mut Ui, sizes: &[FolderSize]) -> Option<PathBuf> {
+/// A cache folder of an installed app also gets "Clear cache…", which returns
+/// that app's bundle ID.
+fn folder_list(
+    ui: &mut Ui,
+    sizes: &[FolderSize],
+    owners: &CacheOwners,
+    entry: Option<CacheEntry>,
+) -> (Option<PathBuf>, Option<String>) {
     let p = palette(ui);
     let max = sizes.first().map_or(1, |s| s.size).max(1);
     let mut open = None;
+    let mut request = None;
     theme::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         for s in sizes.iter().take(MAX_ROWS) {
@@ -633,6 +758,11 @@ fn folder_list(ui: &mut Ui, sizes: &[FolderSize]) -> Option<PathBuf> {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format_bytes(s.size)).strong());
+                    if let (Some(entry), Some(id)) = (entry, owners.get(&s.path))
+                        && clear_cache_button(ui, entry)
+                    {
+                        request = Some(id.clone());
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let button = egui::Button::new(RichText::new(label).color(p.text))
                             .frame(false)
@@ -661,14 +791,33 @@ fn folder_list(ui: &mut Ui, sizes: &[FolderSize]) -> Option<PathBuf> {
             );
         }
     });
-    open
+    (open, request)
+}
+
+/// "Clear cache…" on a folder row. It only asks to open App Caches, which
+/// scans afresh; nothing is moved from here.
+fn clear_cache_button(ui: &mut Ui, entry: CacheEntry) -> bool {
+    let text = format!("{}  Clear cache…", egui_phosphor::regular::BROOM);
+    match entry {
+        CacheEntry::Ready => ui
+            .add(egui::Button::new(text))
+            .on_hover_text(
+                "Opens App Caches for this app. Sizes there come from a fresh scan and may differ.",
+            )
+            .clicked(),
+        CacheEntry::Unavailable(why) => {
+            ui.add_enabled(false, egui::Button::new(text))
+                .on_disabled_hover_text(why);
+            false
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn listing(path: &str) -> Vec<FolderSize> {
         vec![FolderSize {
@@ -702,10 +851,13 @@ mod tests {
     #[test]
     fn a_cancelled_folder_analysis_restores_the_previous_listing() {
         let mut page = StoragePage::new(PathBuf::from("/h"));
-        page.previous = Some((PathBuf::from("/h"), listing("/h/old")));
+        page.previous = Some((PathBuf::from("/h"), listing("/h/old"), CacheOwners::new()));
         page.current = PathBuf::from("/h/sub");
         let partial = listing("/h/sub/partial");
-        let job = Job::spawn("test-storage", egui::Context::default(), move |_| partial).unwrap();
+        let job = Job::spawn("test-storage", egui::Context::default(), move |_| {
+            (partial, CacheOwners::new())
+        })
+        .unwrap();
         job.progress.cancel();
         page.job = Some(job);
         finish(&mut page);
@@ -718,7 +870,7 @@ mod tests {
     fn a_crashed_folder_analysis_says_so_and_keeps_the_previous_listing() {
         let mut page = StoragePage::new(PathBuf::from("/h"));
         page.explore = true;
-        page.previous = Some((PathBuf::from("/h"), listing("/h/old")));
+        page.previous = Some((PathBuf::from("/h"), listing("/h/old"), CacheOwners::new()));
         page.job = Some(
             Job::spawn("test-crash", egui::Context::default(), |_| {
                 panic!("fixture crash")
@@ -787,5 +939,261 @@ mod tests {
         h.get_by_label("/h/dirgpj");
         h.get_by_label("filegpj");
         assert_eq!(h.query_all_by_label_contains("\u{202E}").count(), 0);
+    }
+
+    fn app(name: &str, id: Option<&str>) -> InstalledApp {
+        InstalledApp {
+            name: name.into(),
+            bundle_id: id.map(String::from),
+            path: PathBuf::from(format!("/Applications/{name}.app")),
+        }
+    }
+
+    /// A fake home with these folders in its cache directory.
+    fn home_with_caches(names: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = rustclean_safety::platform::canonicalize(dir.path()).unwrap();
+        let caches = rustclean_safety::platform::user_cache_dir(&home);
+        for n in names {
+            std::fs::create_dir_all(caches.join(n)).unwrap();
+        }
+        (dir, home)
+    }
+
+    fn cache(home: &Path, name: &str) -> PathBuf {
+        rustclean_safety::platform::user_cache_dir(home).join(name)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cache_folder_named_for_one_installed_bundle_id_maps_to_it() {
+        let (_d, home) =
+            home_with_caches(&["com.foo.Bar", "com.foo.Bar.ShipIt", "com.foo.Bar.helper"]);
+        let installed = [app("Bar", Some("com.foo.bar"))];
+        // Case-insensitive, and the installed app's own spelling comes back.
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.foo.Bar"), &installed).as_deref(),
+            Some("com.foo.bar")
+        );
+        for other in ["com.foo.Bar.ShipIt", "com.foo.Bar.helper"] {
+            assert_eq!(cache_owner(&home, &cache(&home, other), &installed), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unmappable_folders_get_no_cache_owner() {
+        let (_d, home) = home_with_caches(&["Bar", "com.gone.app", "com.foo.bar", "com.dup.id"]);
+        let installed = [
+            app("Bar", Some("com.foo.bar")),
+            app("NoId", None),
+            app("Dup", Some("com.dup.id")),
+            app("Dup copy", Some("com.dup.id")),
+        ];
+        // Named for the app, not its ID.
+        assert_eq!(cache_owner(&home, &cache(&home, "Bar"), &installed), None);
+        // No installed app has this ID (orphan).
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.gone.app"), &installed),
+            None
+        );
+        // Two installed apps share the ID.
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.dup.id"), &installed),
+            None
+        );
+        // Not there at all.
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.foo.baz"), &installed),
+            None
+        );
+        // A file, not a folder.
+        std::fs::write(cache(&home, "com.file.id"), b"x").unwrap();
+        let with_file = [app("F", Some("com.file.id"))];
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.file.id"), &with_file),
+            None
+        );
+        // Mapped for the one that qualifies.
+        assert!(cache_owner(&home, &cache(&home, "com.foo.bar"), &installed).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_direct_children_of_the_cache_directory_map() {
+        let (_d, home) = home_with_caches(&["com.foo.bar/com.foo.bar"]);
+        let installed = [app("Bar", Some("com.foo.bar"))];
+        let nested = cache(&home, "com.foo.bar/com.foo.bar");
+        assert_eq!(cache_owner(&home, &nested, &installed), None);
+        // The same name elsewhere in the home folder.
+        let elsewhere = home.join("Documents/com.foo.bar");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(cache_owner(&home, &elsewhere, &installed), None);
+        let containers = home.join("Library/Containers/com.foo.bar");
+        std::fs::create_dir_all(&containers).unwrap();
+        assert_eq!(cache_owner(&home, &containers, &installed), None);
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn a_linked_cache_folder_has_no_owner_and_is_not_listed() {
+        let (_d, home) = home_with_caches(&["real"]);
+        let link = cache(&home, "com.foo.bar");
+        std::os::unix::fs::symlink(cache(&home, "real"), &link).unwrap();
+        let installed = [app("Bar", Some("com.foo.bar"))];
+        assert_eq!(cache_owner(&home, &link, &installed), None);
+        // The folder explorer drops links, so a link never gets a row.
+        let rows = folder_sizes(
+            &rustclean_safety::platform::user_cache_dir(&home),
+            &rustclean_core::Progress::new(),
+        );
+        let names: Vec<_> = rows
+            .iter()
+            .map(|r| r.path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["real"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_systems_never_map_a_cache_owner() {
+        let (_d, home) = home_with_caches(&["com.foo.bar"]);
+        let installed = [app("Bar", Some("com.foo.bar"))];
+        assert_eq!(
+            cache_owner(&home, &cache(&home, "com.foo.bar"), &installed),
+            None
+        );
+        assert!(owners_in(&home, &cache(&home, ""), &[]).is_empty());
+    }
+
+    fn folder(path: &str) -> FolderSize {
+        FolderSize {
+            path: PathBuf::from(path),
+            size: 5,
+            files: 1,
+            unreadable: 0,
+            is_dir: true,
+        }
+    }
+
+    fn with_buttons(entry: Option<CacheEntry>) -> StoragePage {
+        let mut page = StoragePage::new(PathBuf::from("/h"));
+        page.explore_for_test(Some(vec![folder("/h/mapped"), folder("/h/plain")]));
+        page.cache_owners
+            .insert(PathBuf::from("/h/mapped"), "com.foo.bar".into());
+        page.set_cache_entry(entry);
+        page
+    }
+
+    #[test]
+    fn clear_cache_is_on_mapped_rows_only_and_emits_the_bundle_id() {
+        let mut h = open(with_buttons(Some(CacheEntry::Ready)), None);
+        assert_eq!(h.query_all_by_label_contains("Clear cache").count(), 1);
+        h.get_by_label_contains("Clear cache").click();
+        h.step();
+        assert_eq!(
+            h.state_mut().take_cache_request().as_deref(),
+            Some("com.foo.bar")
+        );
+        assert_eq!(h.state_mut().take_cache_request(), None, "taken once");
+        // The button only asks; the page is still read-only and unchanged.
+        assert!(h.state().job.is_none());
+    }
+
+    #[test]
+    fn without_an_entry_there_is_no_button() {
+        let h = open(with_buttons(None), None);
+        assert_eq!(h.query_all_by_label_contains("Clear cache").count(), 0);
+    }
+
+    #[test]
+    fn a_hidden_app_caches_page_disables_the_button() {
+        let off = CacheEntry::Unavailable("Turn on Junk Cleaner in Settings");
+        let mut h = open(with_buttons(Some(off)), None);
+        let button = h.get_by_label_contains("Clear cache");
+        assert!(button.accesskit_node().is_disabled());
+        button.click();
+        h.step();
+        assert_eq!(h.state_mut().take_cache_request(), None);
+    }
+
+    #[test]
+    fn a_cancelled_navigation_gets_its_buttons_back() {
+        let mut page = with_buttons(Some(CacheEntry::Ready));
+        page.current = PathBuf::from("/h");
+        page.analyse(&egui::Context::default(), PathBuf::from("/h/mapped"));
+        assert!(page.cache_owners.is_empty(), "the new listing starts clean");
+        page.job.as_ref().unwrap().progress.cancel();
+        finish(&mut page);
+        assert_eq!(page.cache_owners.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_listing_of_the_cache_directory_maps_its_owners_once() {
+        // Needs one app installed on this machine with an ID of its own.
+        let apps = rustclean_apps::installed_apps(&PathBuf::from("/nonexistent-home"));
+        let Some(id) = apps.iter().filter_map(|a| a.bundle_id.clone()).find(|id| {
+            apps.iter()
+                .filter(|a| a.bundle_id.as_ref() == Some(id))
+                .count()
+                == 1
+        }) else {
+            return;
+        };
+        let (_d, home) = home_with_caches(&[id.as_str(), "not.an.app.id"]);
+        let caches = rustclean_safety::platform::user_cache_dir(&home);
+        let mut page = StoragePage::new(home.clone());
+        page.analyse(&egui::Context::default(), caches.clone());
+        finish(&mut page);
+        assert_eq!(page.cache_owners.len(), 1);
+        assert_eq!(page.cache_owners.get(&caches.join(&id)), Some(&id));
+        // Any other folder gets none.
+        page.analyse(&egui::Context::default(), home.clone());
+        finish(&mut page);
+        assert!(page.cache_owners.is_empty());
+    }
+
+    #[test]
+    fn a_notice_explains_why_the_hand_off_did_not_happen() {
+        let mut page = with_buttons(None);
+        page.set_notice("App Caches is busy. Try again when it finishes.");
+        let h = open(page, None);
+        h.get_by_label("App Caches is busy. Try again when it finishes.");
+    }
+
+    /// Read-only check on this machine: how many rows of the real cache
+    /// folder would get a button. Prints counts only.
+    /// `cargo test -p rustclean real_machine_cache_buttons -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "reads the real home folder; run by hand"]
+    fn real_machine_cache_buttons() {
+        let home = rustclean_safety::platform::home_dir().expect("home");
+        let dir = rustclean_safety::platform::user_cache_dir(&home);
+        let started = std::time::Instant::now();
+        let installed = rustclean_apps::installed_apps(&home);
+        let apps_took = started.elapsed();
+        let sizes: Vec<FolderSize> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| FolderSize {
+                path: e.path(),
+                size: 0,
+                files: 0,
+                unreadable: 0,
+                is_dir: e.file_type().is_ok_and(|t| t.is_dir()),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let owners = owners_in(&home, &dir, &sizes);
+        println!(
+            "installed apps: {} (listed in {apps_took:?}); cache entries: {}; folders: {}; buttons: {}; owners_in took {:?}",
+            installed.len(),
+            sizes.len(),
+            sizes.iter().filter(|s| s.is_dir).count(),
+            owners.len(),
+            started.elapsed()
+        );
     }
 }

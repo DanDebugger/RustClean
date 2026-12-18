@@ -352,4 +352,64 @@ mod tests {
         assert_eq!(result.not_attempted(), 1);
         assert!(e.root.join("a").exists());
     }
+
+    /// A hand-built plan (candidates forged as Safe, as a buggy module or a
+    /// tampered list could) still cannot remove guarded files: the validator
+    /// re-checks the path at removal time (rule 6).
+    #[test]
+    fn forged_safe_candidates_for_guarded_paths_are_skipped_at_removal() {
+        let e = env();
+        let names = [
+            "id_rsa",
+            "ID_RSA",
+            "Credentials.JSON",
+            "X.SQLITE",
+            "x.sqlite-wal",
+            "x.sqlite-shm",
+            "logins.json",
+            ".GIT/config",
+            "sub/.git/HEAD",
+        ];
+        let ok = e.root.join("ok.bin");
+        fs::write(&ok, b"1").unwrap();
+        let mut report = scan(&e, SafetyClass::Safe);
+        report.candidates.clear();
+        for n in names.iter().chain(["ok.bin"].iter()) {
+            let f = e.root.join(n);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            if !f.exists() {
+                fs::write(&f, b"x").unwrap();
+            }
+            let mut c =
+                crate::cleanup_plan::tests::candidate(f.to_str().unwrap(), SafetyClass::Safe);
+            c.target_root = e.root.clone();
+            c.fingerprint = rustclean_safety::FileFingerprint::from_metadata(
+                &fs::symlink_metadata(&f).unwrap(),
+            );
+            report.candidates.push(c);
+        }
+        let plan =
+            CleanupPlan::from_selection(&report.candidates, RemovalMethod::Quarantine, false)
+                .approve(false)
+                .unwrap();
+        let result = quarantine_cleaner(&e, None).execute(&plan, &Progress::new());
+        for n in names {
+            assert!(e.root.join(n).exists(), "{n} was removed");
+        }
+        for r in &result.results {
+            if r.path == ok {
+                assert!(matches!(r.outcome, ItemOutcome::Removed { .. }), "{:?}", r);
+            } else {
+                assert!(
+                    matches!(
+                        r.outcome,
+                        ItemOutcome::Skipped(ValidationError::Protected(_))
+                    ),
+                    "{:?}",
+                    r
+                );
+            }
+        }
+        assert_eq!(result.removed(), 1);
+    }
 }

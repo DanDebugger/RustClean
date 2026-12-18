@@ -93,7 +93,7 @@ pub(super) fn for_page(id: &str) -> &'static ModuleView {
     match id {
         "junk" => &junk::VIEW,
         "appcache" => &app_caches::VIEW,
-        "chrome" => &browser::VIEW,
+        "chrome" | "edge" | "brave" | "vivaldi" | "chromium" | "arc" => &browser::VIEW,
         "developer" => &developer::VIEW,
         "large" => &large_files::VIEW,
         "dupes" => &duplicates::VIEW,

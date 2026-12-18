@@ -152,7 +152,13 @@ pub fn apply(action: Action, page: &mut Page, state: &mut Loaded, ctx: &Context)
             match to {
                 Page::JunkCleaner => state.junk.start_scan(ctx),
                 Page::AppCaches => state.app_caches.start_scan(ctx),
-                Page::BrowserCleaner => state.browser.start_scan(ctx),
+                // Every detected browser, like Smart Scan.
+                Page::BrowserCleaner => {
+                    state.browser.start_scan(ctx);
+                    for b in &mut state.more_browsers {
+                        b.start_scan(ctx);
+                    }
+                }
                 Page::DeveloperCleaner => state.developer.start_scan(ctx),
                 Page::LargeFiles => state.large_files.start_scan(ctx),
                 Page::DuplicateFinder => state.duplicates.start_scan(ctx),
@@ -235,6 +241,11 @@ impl Palette {
             ui.add_space(space::S);
             let hits = filter(entries, &self.query);
             if hits.is_empty() {
+                // Enter took the focus off the field; give it back so the
+                // user can keep typing.
+                if confirm {
+                    input.request_focus();
+                }
                 ui.label(RichText::new("Nothing matches.").color(palette(ui).muted));
                 return;
             }
@@ -302,6 +313,8 @@ mod tests {
             "clean now",
             "clean selected",
             "restore",
+            "back up",
+            "backup now",
             "purge",
             "delete",
             "remove",
@@ -312,15 +325,114 @@ mod tests {
             "reset",
             "empty",
         ];
-        let list = entries(None);
+        let (_tmp, home) = crate::ui_snapshots::fake_home();
+        let mut prefs = crate::prefs::Preferences::everything();
+        prefs.motion = crate::prefs::MotionPref::Off;
+        crate::prefs::save(&home, &prefs).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1280.0, 860.0])
+            .build_eframe(move |cc| crate::app::RustCleanApp::with_home(cc, Some(home.clone())));
+        for _ in 0..6 {
+            h.step();
+        }
+        let with_state = entries(h.state().state.as_ref());
+        // The loaded list must really include the scan entries.
+        assert!(
+            with_state
+                .iter()
+                .any(|e| matches!(e.action, Action::ScanPage(_))),
+            "no Scan entries were built from a loaded state"
+        );
+        let mut list = entries(None);
         assert!(!list.is_empty());
+        list.extend(with_state);
+        // Backup is reachable only as a place to go. Every entry that names
+        // it must be plain navigation: no backup, check or restore action.
+        let backup: Vec<_> = list
+            .iter()
+            .filter(|e| e.label.to_lowercase().contains("backup"))
+            .collect();
+        assert!(!backup.is_empty(), "no way to open the Backup page");
+        for e in backup {
+            assert_eq!(e.action, Action::Go(Page::Backup), "{e:?}");
+            assert_eq!(e.label, "Go to Backup");
+        }
         for e in &list {
             assert!(changes_nothing_but_the_view(e.action), "{e:?}");
             let label = e.label.to_lowercase();
             for word in forbidden {
                 assert!(!label.contains(word), "{:?} mentions {word}", e.label);
             }
+            // "Clean" on its own is a verb; "Junk Cleaner" is a page name.
+            assert!(
+                !label
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| matches!(w, "clean" | "cleans" | "cleaning")),
+                "{:?} offers to clean",
+                e.label
+            );
         }
+    }
+
+    /// The browser scan starts Chrome and every other detected browser; with
+    /// only Chrome it starts just Chrome.
+    #[test]
+    fn browser_scan_starts_every_detected_browser() {
+        let (_tmp, home) = crate::ui_snapshots::fake_home();
+        let mut prefs = crate::prefs::Preferences::everything();
+        prefs.motion = crate::prefs::MotionPref::Off;
+        crate::prefs::save(&home, &prefs).unwrap();
+        let h2 = home.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1280.0, 860.0])
+            .build_eframe(move |cc| crate::app::RustCleanApp::with_home(cc, Some(h2.clone())));
+        for _ in 0..6 {
+            h.step();
+        }
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let state = app.state.as_mut().unwrap();
+        assert!(state.more_browsers.is_empty(), "fixture has only Chrome");
+        let mut page = Page::Dashboard;
+
+        // Only Chrome: unchanged.
+        apply(
+            Action::ScanPage(Page::BrowserCleaner),
+            &mut page,
+            state,
+            &ctx,
+        );
+        assert_eq!(page, Page::BrowserCleaner);
+        assert!(state.browser.is_busy());
+
+        // Add Edge: leftover data is enough for it to count as detected.
+        let edge_cache = rustclean_browser::SPECS[1].cache_dir(&home);
+        let Some(edge_cache) = edge_cache else { return };
+        std::fs::create_dir_all(&edge_cache).unwrap();
+        let module =
+            rustclean_browser::BrowserModule::new(rustclean_browser::SPECS[1], home.clone());
+        state.more_browsers.push(crate::scan_page::ScanPage::new(
+            "edge",
+            Box::new(module),
+            home.clone(),
+            state.rules.clone(),
+        ));
+        for _ in 0..200 {
+            state.browser.poll_jobs();
+            if !state.browser.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!state.browser.is_busy() && !state.more_browsers[0].is_busy());
+        apply(
+            Action::ScanPage(Page::BrowserCleaner),
+            &mut page,
+            state,
+            &ctx,
+        );
+        assert!(state.browser.is_busy(), "Chrome scan not started");
+        assert!(state.more_browsers[0].is_busy(), "Edge scan not started");
     }
 
     #[test]
@@ -330,7 +442,7 @@ mod tests {
         for page in navigation::all_pages() {
             assert!(has(Action::Go(page)), "{page:?}");
         }
-        assert!(!has(Action::Go(Page::BackupSync)));
+        assert!(has(Action::Go(Page::Backup)));
         assert!(has(Action::StartSmartScan));
         assert!(has(Action::Appearance(ThemePreference::Dark)));
         assert!(list.iter().any(|e| e.label == "Open Settings"));
@@ -346,5 +458,139 @@ mod tests {
         assert_eq!(first("docker go"), Some(Action::Go(Page::Docker)));
         assert!(filter(&list, "zzzzqq").is_empty());
         assert_eq!(filter(&list, "  ").len(), list.len());
+    }
+
+    /// Enter with no match used to take the focus off the field for good.
+    #[test]
+    fn typing_continues_after_enter_on_a_query_with_no_match() {
+        use egui_kittest::kittest::Queryable;
+        let mut palette = Palette::default();
+        palette.open();
+        let list = entries(None);
+        let mut h = egui_kittest::Harness::new_ui_state(
+            move |ui, palette: &mut Palette| {
+                palette.show(ui.ctx(), &list);
+                // Expose the query through a label the test can read.
+                egui::Area::new(Id::new("probe")).show(ui.ctx(), |ui| {
+                    ui.label(format!("query={}", palette.query));
+                });
+            },
+            palette,
+        );
+        let settle = |h: &mut egui_kittest::Harness<'_, _>| {
+            for _ in 0..4 {
+                h.step();
+            }
+        };
+        settle(&mut h);
+        h.get_by_label("Command palette search").type_text("zzzz");
+        settle(&mut h);
+        h.key_press(Key::Enter);
+        settle(&mut h);
+        h.get_by_label("Command palette search").type_text("q");
+        settle(&mut h);
+        assert!(h.query_by_label("query=zzzzq").is_some());
+    }
+
+    /// Harness state for the edge-case tests: the palette plus every action
+    /// it returned.
+    struct Rig {
+        palette: Palette,
+        chosen: Vec<Action>,
+    }
+
+    fn rig() -> egui_kittest::Harness<'static, Rig> {
+        let mut palette = Palette::default();
+        palette.open();
+        let list = entries(None);
+        egui_kittest::Harness::new_ui_state(
+            move |ui, rig: &mut Rig| {
+                if let Some(a) = rig.palette.show(ui.ctx(), &list) {
+                    rig.chosen.push(a);
+                }
+                egui::Area::new(Id::new("probe")).show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "query={} open={}",
+                        rig.palette.query, rig.palette.open
+                    ));
+                });
+            },
+            Rig {
+                palette,
+                chosen: Vec::new(),
+            },
+        )
+    }
+
+    fn settle(h: &mut egui_kittest::Harness<'_, Rig>) {
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+
+    #[test]
+    fn backspacing_a_no_match_query_then_enter_chooses_the_highlighted_row() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = rig();
+        settle(&mut h);
+        h.get_by_label("Command palette search")
+            .type_text("settingsq");
+        settle(&mut h);
+        h.key_press(Key::Enter);
+        settle(&mut h);
+        assert!(h.state().chosen.is_empty());
+        assert!(h.state().palette.open);
+        h.key_press(Key::Backspace);
+        settle(&mut h);
+        assert_eq!(h.state().palette.query, "settings");
+        h.key_press(Key::Enter);
+        settle(&mut h);
+        assert_eq!(h.state().chosen, vec![Action::Go(Page::Settings)]);
+        assert!(!h.state().palette.open);
+    }
+
+    #[test]
+    fn escape_after_enter_on_no_match_closes_without_acting() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = rig();
+        settle(&mut h);
+        h.get_by_label("Command palette search").type_text("zzzz");
+        settle(&mut h);
+        h.key_press(Key::Enter);
+        settle(&mut h);
+        assert!(h.state().palette.open);
+        h.key_press(Key::Escape);
+        settle(&mut h);
+        assert!(!h.state().palette.open);
+        assert!(h.state().chosen.is_empty());
+    }
+
+    #[test]
+    fn repeated_enter_on_no_match_neither_acts_nor_closes() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = rig();
+        settle(&mut h);
+        h.get_by_label("Command palette search").type_text("zzzz");
+        settle(&mut h);
+        for _ in 0..5 {
+            h.key_press(Key::Enter);
+            settle(&mut h);
+        }
+        assert!(h.state().palette.open);
+        assert!(h.state().chosen.is_empty());
+        h.get_by_label("Command palette search").type_text("q");
+        settle(&mut h);
+        assert_eq!(h.state().palette.query, "zzzzq");
+    }
+
+    #[test]
+    fn enter_on_an_empty_query_chooses_the_first_entry_and_closes() {
+        let mut h = rig();
+        settle(&mut h);
+        h.key_press(Key::Enter);
+        settle(&mut h);
+        let first = entries(None)[0].action;
+        assert_eq!(h.state().chosen, vec![first]);
+        assert!(!h.state().palette.open);
     }
 }

@@ -143,7 +143,7 @@ fn protection(ui: &mut Ui, state: &Loaded) {
         ),
         "Unknown and Protected files cannot be selected.",
         "Operating-system caches are not scanned.",
-        "Chrome bookmarks, passwords, history, cookies, extensions and profiles are always protected.",
+        "Browser bookmarks, passwords, history, cookies, extensions and profiles are always protected.",
         "Developer caches are included only where removing any subset of files is harmless.",
         "Docker is cleaned only through the Docker API, never by touching its disk image; running containers, images in use and volumes in use are never offered.",
     ] {

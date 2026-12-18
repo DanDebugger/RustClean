@@ -6,9 +6,10 @@ use rustclean_core::{
     Cleaner, CleanupModule, CleanupPlan, Progress, RemovalMethod, Remover, SafetyClass, Scanner,
     format_bytes,
 };
-use rustclean_junk::{DeveloperModule, JunkModule};
+use rustclean_junk::{DeveloperModule, JunkModule, RunningApps};
 use rustclean_safety::{ProtectionRules, RemovalError, home_dir};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 struct Refuse;
 impl Remover for Refuse {
@@ -75,6 +76,21 @@ fn run(module: &dyn CleanupModule, rules: &ProtectionRules) {
     for (r, n) in reasons {
         println!("    review: {n:>6} × {r}");
     }
+    // The warning a confirmation would show for everything selectable here
+    // (read-only: only reads folder names and the process list).
+    let selectable = CleanupPlan::from_selection(
+        report.candidates.iter().filter(|c| c.class.is_selectable()),
+        RemovalMethod::Trash,
+        true,
+    );
+    let t = Instant::now();
+    let warning = module.active_warning_for(selectable.items());
+    println!(
+        "  plan-aware warning for {} selectable files ({:?}): {:?}",
+        selectable.items().len(),
+        t.elapsed(),
+        warning
+    );
     let safe = report
         .candidates
         .iter()
@@ -104,7 +120,24 @@ fn run(module: &dyn CleanupModule, rules: &ProtectionRules) {
 
 fn main() {
     let home = home_dir().expect("HOME");
+    for round in 1..=3 {
+        let t = Instant::now();
+        let snap = RunningApps::snapshot();
+        let full = t.elapsed();
+        let t = Instant::now();
+        let names = RunningApps::process_names();
+        println!(
+            "round {round}: RunningApps::snapshot() {full:?} (empty: {}), process_names() {:?} (empty: {})",
+            snap.is_empty(),
+            t.elapsed(),
+            names.is_empty()
+        );
+    }
     let rules = ProtectionRules::for_home(&home);
-    run(&JunkModule::new(home.clone()), &rules);
+    // The app refreshes a module before each scan; that reads installed apps
+    // so the warning can use their display names.
+    let mut junk = JunkModule::new(home.clone());
+    junk.refresh();
+    run(&junk, &rules);
     run(&DeveloperModule::new(home.clone()), &rules);
 }

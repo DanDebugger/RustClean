@@ -25,6 +25,12 @@ pub(super) const VIEW: ModuleView = ModuleView {
     ..PLAIN
 };
 
+/// Whether a group key is a plain bundle ID, so that App Caches can look for
+/// its folders (it checks the form again) ("Unknown ID" and other text are not).
+pub(in crate::scan_page) fn is_bundle_id(key: &str) -> bool {
+    key.contains('.') && !key.contains(char::is_whitespace)
+}
+
 /// From the path under `Library`; `None` for anywhere else.
 pub(super) fn folder_kind(path: &Path) -> Option<&'static str> {
     let mut parts = path.components().filter_map(|c| match c {

@@ -188,7 +188,7 @@ fn view_fixture(home: &Path, view: &str) -> rustclean_core::ScanReport {
             let why = "no installed app from this developer (com.example) was found; check before removing";
             [
                 ("Library/Application Support/com.example.Editor/documents.index", "com.example.Editor", Review, 120_000_000, why),
-                ("Library/Application Support/com.example.Editor/license.key", "com.example.Editor", Protected, 4_000, "may contain keys or credentials (\".key\"); never removed"),
+                ("Library/Application Support/com.example.Editor/license.key", "com.example.Editor", Protected, 4_000, "Its path contains \".key\", which can mean keys or credentials"),
                 ("Library/Preferences/com.example.Editor.plist", "com.example.Editor", Review, 12_000, why),
                 ("Library/Logs/org.oldvendor.Sync/sync.log", "org.oldvendor.Sync", Review, 30_000_000, "no installed app from this developer (org.oldvendor) was found; check before removing"),
             ]
@@ -1152,6 +1152,97 @@ pub(crate) fn wait_idle(h: &mut Harness<'_, RustCleanApp>) {
     }
 }
 
+/// The Backup page: empty, previewed, the opt-in dialog, a finished backup
+/// and the restore. Drives are fixtures, and the "drive" is a temp folder.
+fn shoot_backup(h: &mut Harness<'_, RustCleanApp>, out: &Path, home: &Path, w: f32) {
+    use egui_kittest::kittest::Queryable;
+    use rustclean_backup::volumes::{NOT_EXTERNAL, Volume, describe_file_system};
+    let mb = 1024 * 1024;
+    let docs = home.join("Documents");
+    write(&docs.join("Taxes 2025.pdf"), 2 * mb);
+    write(&docs.join("Trip/photo-001.jpg"), 3 * mb);
+    write(&docs.join("Notes/ideas.txt"), 4 * 1024);
+    write(&docs.join(".env"), 200);
+    let drive_dir = tempfile::tempdir().unwrap();
+    let drive = rustclean_safety::platform::canonicalize(drive_dir.path()).unwrap();
+    let volume = |name: &str, mount: &Path, fs: &str, free: u64, flagged: bool| {
+        let (max_file_size, notes) = describe_file_system(fs);
+        Volume {
+            name: name.into(),
+            mount_point: mount.to_path_buf(),
+            file_system: fs.into(),
+            available_space: free,
+            removable: !flagged,
+            not_external: flagged.then_some(NOT_EXTERNAL),
+            max_file_size,
+            notes,
+        }
+    };
+    let ctx = h.ctx.clone();
+    fn page<'a>(h: &'a mut Harness<'_, RustCleanApp>) -> &'a mut crate::backup_page::BackupPage {
+        &mut h.state_mut().state.as_mut().unwrap().backup
+    }
+    h.state_mut().page = Page::Backup;
+    page(h).set_volumes_for_test(vec![
+        volume("Backup SSD", &drive, "exFAT", 480_000_000_000, false),
+        volume(
+            "USB stick",
+            Path::new("/Volumes/USB"),
+            "msdos",
+            14_000_000_000,
+            false,
+        ),
+        volume(
+            "Macintosh HD",
+            Path::new("/"),
+            "apfs",
+            120_000_000_000,
+            true,
+        ),
+    ]);
+    shoot(h, out, "backup-empty", w);
+    page(h).pick_for_test(std::slice::from_ref(&docs), &drive);
+    page(h).preview_for_test(&ctx);
+    for _ in 0..3 {
+        h.step();
+    }
+    if let Some(n) = h.query_by_label_contains("Not backed up (") {
+        n.scroll_to_me();
+    }
+    shoot(h, out, "backup-preview", w);
+    page(h).open_opt_in_for_test(true);
+    shoot(h, out, "backup-optin", w);
+    page(h).open_opt_in_for_test(false);
+    page(h).back_up_for_test(&ctx);
+    page(h).settle_for_test(&ctx);
+    for _ in 0..3 {
+        h.step();
+    }
+    if let Some(n) = h.query_by_label_contains("Backup complete") {
+        n.scroll_to_me();
+    }
+    shoot(h, out, "backup-done", w);
+    page(h).open_restore_for_test(true);
+    shoot(h, out, "backup-restore-confirm", w);
+    page(h).open_restore_for_test(false);
+    let target = docs.join("Restored for screenshot");
+    page(h).restore_for_test(&ctx, &target, rustclean_backup::ConflictPolicy::Skip);
+    for _ in 0..3 {
+        h.step();
+    }
+    // The page brings a fresh result into view by itself.
+    for _ in 0..3 {
+        h.step();
+    }
+    if let Some(n) = h.query_by_label_contains("Restore complete") {
+        n.scroll_to_me();
+    }
+    shoot(h, out, "backup-restored", w);
+    // Keep the fixture folders out of later pages' scans.
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(docs.join("Notes"));
+}
+
 fn shoot(h: &mut Harness<'_, RustCleanApp>, out: &Path, name: &str, width: f32) {
     for _ in 0..3 {
         h.step();
@@ -1160,6 +1251,29 @@ fn shoot(h: &mut Harness<'_, RustCleanApp>, out: &Path, name: &str, width: f32) 
     let path = out.join(format!("{name}-{}.png", width as u32));
     img.save(&path).expect("save png");
     println!("wrote {}", path.display());
+}
+
+/// Only the Backup page, at every size (quicker than all of `ui_snapshots`).
+#[test]
+#[ignore = "renders PNGs; run explicitly"]
+fn backup_snapshots() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/screenshots");
+    fs::create_dir_all(&out).unwrap();
+    let (_tmp, home) = fake_home();
+    let mut preferences = crate::prefs::Preferences::everything();
+    preferences.motion = crate::prefs::MotionPref::Off;
+    crate::prefs::save(&home, &preferences).unwrap();
+    for (w, h) in WIDTHS {
+        let home2 = home.clone();
+        let mut harness = Harness::builder()
+            .with_size([w, h])
+            .with_pixels_per_point(2.0)
+            .with_theme(egui::Theme::Light)
+            .wgpu()
+            .build_eframe(move |cc| RustCleanApp::with_home(cc, Some(home2.clone())));
+        harness.step();
+        shoot_backup(&mut harness, &out, &home, w);
+    }
 }
 
 #[test]
@@ -1313,6 +1427,39 @@ fn ui_snapshots() {
         shoot(&mut harness, &out, "appcaches-dark", w);
         harness.ctx.set_theme(egui::ThemePreference::Light);
 
+        // One app's caches ("Clear cache…" from App Leftovers): the first
+        // folder is named for the app, the second is matched by name only.
+        {
+            let s = harness.state_mut().state.as_mut().unwrap();
+            let report = s.app_caches.report_for_test();
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            for c in &report.candidates {
+                if !roots.contains(&c.target_root) {
+                    roots.push(c.target_root.clone());
+                }
+            }
+            let found = rustclean_junk::AppMatch {
+                exact: roots.iter().take(1).cloned().collect(),
+                by_name: roots.iter().skip(1).take(1).cloned().collect(),
+            };
+            s.app_caches
+                .scope_for_test(crate::scan_page::AppCacheScope::new("Example App", found));
+        }
+        shoot_both(&mut harness, &out, "appcaches-scoped", w);
+        harness
+            .state_mut()
+            .state
+            .as_mut()
+            .unwrap()
+            .app_caches
+            .open_confirm();
+        shoot_both(&mut harness, &out, "appcaches-scoped-confirm", w);
+        {
+            let s = harness.state_mut().state.as_mut().unwrap();
+            s.app_caches.close_confirm_for_test();
+            s.app_caches.show_all_apps();
+        }
+
         harness.state_mut().page = Page::SmartScan;
         shoot_both(&mut harness, &out, "smartscan", w);
 
@@ -1395,6 +1542,8 @@ fn ui_snapshots() {
         shoot(&mut harness, &out, "quarantine-confirm", w);
         quarantine(&mut harness).confirm_for_test(false);
 
+        shoot_backup(&mut harness, &out, &home, w);
+
         harness.state_mut().page = Page::Settings;
         shoot(&mut harness, &out, "settings", w);
         harness.ctx.set_theme(egui::ThemePreference::Dark);
@@ -1447,5 +1596,109 @@ fn ui_snapshots() {
             shoot(&mut harness, &out, "rail-dark", w);
             harness.ctx.set_theme(egui::ThemePreference::Light);
         }
+    }
+}
+
+/// The Storage folder explorer at the cache folder ("Clear cache…" buttons,
+/// enabled and disabled), then the App Caches page it opens. Only these
+/// pages, at every size (quicker than all of `ui_snapshots`).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "renders PNGs; run explicitly"]
+fn storage_cache_snapshots() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/screenshots");
+    fs::create_dir_all(&out).unwrap();
+    let (_tmp, home) = fake_home();
+    let mut preferences = crate::prefs::Preferences::everything();
+    preferences.motion = crate::prefs::MotionPref::Off;
+    crate::prefs::save(&home, &preferences).unwrap();
+    // Two apps installed on this machine, each with a folder of its own.
+    let caches = rustclean_safety::platform::user_cache_dir(&home);
+    let apps = rustclean_apps::installed_apps(Path::new("/nonexistent-home"));
+    let ids: Vec<String> = apps
+        .iter()
+        .filter_map(|a| a.bundle_id.clone())
+        .filter(|id| !id.starts_with("com.apple."))
+        .filter(|id| {
+            apps.iter()
+                .filter(|a| a.bundle_id.as_ref() == Some(id))
+                .count()
+                == 1
+        })
+        .take(2)
+        .collect();
+    assert_eq!(ids.len(), 2, "needs two installed apps with bundle IDs");
+    for id in &ids {
+        write(&caches.join(id).join("Cache/data_0"), 4 * 1024 * 1024);
+    }
+    let mut rows: Vec<rustclean_storage::FolderSize> = ids
+        .iter()
+        .chain(
+            ["com.postmanlabs.mac", "com.mongodb.compass.ShipIt", "JNA"]
+                .map(String::from)
+                .iter(),
+        )
+        .enumerate()
+        .map(|(n, name)| rustclean_storage::FolderSize {
+            path: caches.join(name),
+            size: 90_000_000 / (n as u64 + 1),
+            files: 3,
+            unreadable: 0,
+            is_dir: true,
+        })
+        .collect();
+    rows.push(rustclean_storage::FolderSize {
+        path: caches.join("a-very-long-folder-name-without-any-spaces-at-all-to-truncate"),
+        size: 1_000_000,
+        files: 1,
+        unreadable: 0,
+        is_dir: true,
+    });
+    let owners: Vec<(PathBuf, String)> =
+        ids.iter().map(|id| (caches.join(id), id.clone())).collect();
+    for (w, h) in WIDTHS {
+        let home2 = home.clone();
+        let mut harness = Harness::builder()
+            .with_size([w, h])
+            .with_pixels_per_point(2.0)
+            .with_theme(egui::Theme::Light)
+            .wgpu()
+            .build_eframe(move |cc| RustCleanApp::with_home(cc, Some(home2.clone())));
+        harness.step();
+        harness.state_mut().page = Page::StorageAnalyzer;
+        harness
+            .state_mut()
+            .state
+            .as_mut()
+            .unwrap()
+            .storage
+            .explore_at_for_test(caches.clone(), rows.clone(), owners.clone());
+        shoot_both(&mut harness, &out, "storage-cache-buttons", w);
+        // Junk Cleaner off: the buttons stay, disabled.
+        let junk = |h: &mut Harness<'_, RustCleanApp>| {
+            h.state_mut().state.as_mut().unwrap().prefs.toggle("junk");
+        };
+        junk(&mut harness);
+        shoot(&mut harness, &out, "storage-cache-disabled", w);
+        junk(&mut harness);
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness
+            .state_mut()
+            .state
+            .as_mut()
+            .unwrap()
+            .storage
+            .request_cache_for_test(&ids[0]);
+        harness.step();
+        harness.step();
+        wait_idle(&mut harness);
+        assert_eq!(
+            harness.state().page,
+            Page::AppCaches,
+            "the hand-off opens App Caches"
+        );
+        shoot_both(&mut harness, &out, "appcaches-from-storage", w);
     }
 }

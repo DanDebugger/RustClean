@@ -9,6 +9,8 @@ use crate::{platform, starts_with_ci};
 #[derive(Debug, Clone)]
 pub struct ProtectionRules {
     home: PathBuf,
+    /// `home` as given plus its resolved form, for the content guard.
+    home_forms: Vec<PathBuf>,
     protected: Vec<PathBuf>,
 }
 
@@ -23,7 +25,12 @@ impl ProtectionRules {
         protected.push(platform::app_data_dir(&home));
         // RustClean's own operation log must survive log cleanup.
         protected.push(platform::app_log_dir(&home));
-        Self { home, protected }
+        let home_forms = platform::home_forms(&home);
+        Self {
+            home,
+            home_forms,
+            protected,
+        }
     }
 
     /// Adds an extra protected location (e.g. from user settings).
@@ -34,6 +41,12 @@ impl ProtectionRules {
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// The home folder as given and in its resolved form. The content guard
+    /// matches key/credential words only below it.
+    pub fn home_forms(&self) -> &[PathBuf] {
+        &self.home_forms
     }
 
     pub fn protected_locations(&self) -> &[PathBuf] {

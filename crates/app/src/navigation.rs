@@ -12,9 +12,7 @@ pub enum Page {
     DeveloperCleaner,
     Docker,
     Security,
-    /// Planned. Not in the navigation; kept so saved choices still resolve.
-    #[allow(dead_code)]
-    BackupSync,
+    Backup,
     StorageAnalyzer,
     DuplicateFinder,
     LargeFiles,
@@ -41,7 +39,12 @@ pub const GROUPS: &[(&str, &[Page])] = &[
     ("MONITORING", &[Page::StorageAnalyzer, Page::Memory]),
     (
         "PROTECTION",
-        &[Page::Security, Page::Quarantine, Page::History],
+        &[
+            Page::Security,
+            Page::Backup,
+            Page::Quarantine,
+            Page::History,
+        ],
     ),
     ("APPLICATION", &[Page::Settings]),
 ];
@@ -59,7 +62,7 @@ impl Page {
             Page::DeveloperCleaner => "Developer Cleaner",
             Page::Docker => "Docker",
             Page::Security => "Security Center",
-            Page::BackupSync => "Backup & Sync",
+            Page::Backup => "Backup",
             Page::StorageAnalyzer => "Storage",
             Page::DuplicateFinder => "Duplicate Finder",
             Page::LargeFiles => "Large Files",
@@ -82,7 +85,7 @@ impl Page {
             Page::DeveloperCleaner => i::CODE,
             Page::Docker => i::CUBE,
             Page::Security => i::SHIELD_CHECK,
-            Page::BackupSync => i::ARROWS_CLOCKWISE,
+            Page::Backup => i::HARD_DRIVE,
             Page::StorageAnalyzer => i::CHART_PIE,
             Page::DuplicateFinder => i::COPY,
             Page::LargeFiles => i::FILE_ARROW_DOWN,

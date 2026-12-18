@@ -1,30 +1,52 @@
-//! Chrome as a [`CleanupModule`].
+//! A browser as a [`CleanupModule`]: one module per browser in the table.
 
 use std::path::PathBuf;
 
 use rustclean_core::{CleanupModule, ScanSpec};
 
-use crate::chrome::{ChromeInstallation, is_chrome_running};
+use crate::engine::{BrowserInstallation, is_running};
+use crate::spec::{BrowserSpec, SPECS};
 
-pub struct ChromeModule {
+pub struct BrowserModule {
+    spec: &'static BrowserSpec,
+    title: String,
     home: PathBuf,
-    installation: Option<ChromeInstallation>,
+    installation: Option<BrowserInstallation>,
 }
 
-impl ChromeModule {
-    pub fn new(home: PathBuf) -> Self {
-        let installation = ChromeInstallation::detect(&home);
-        Self { home, installation }
+impl BrowserModule {
+    pub fn new(spec: &'static BrowserSpec, home: PathBuf) -> Self {
+        let installation = BrowserInstallation::detect(spec, &home);
+        Self {
+            spec,
+            title: format!("Browser Cleaner — {}", spec.name),
+            home,
+            installation,
+        }
+    }
+
+    pub fn spec(&self) -> &'static BrowserSpec {
+        self.spec
     }
 }
 
-impl CleanupModule for ChromeModule {
+/// One module per supported browser that is installed (or has data left
+/// behind). Chrome comes first when present.
+pub fn detected_modules(home: &std::path::Path) -> Vec<BrowserModule> {
+    SPECS
+        .iter()
+        .map(|spec| BrowserModule::new(spec, home.to_path_buf()))
+        .filter(|m| m.is_available())
+        .collect()
+}
+
+impl CleanupModule for BrowserModule {
     fn title(&self) -> &str {
-        "Browser Cleaner — Google Chrome"
+        &self.title
     }
 
     fn refresh(&mut self) {
-        self.installation = ChromeInstallation::detect(&self.home);
+        self.installation = BrowserInstallation::detect(self.spec, &self.home);
     }
 
     fn is_available(&self) -> bool {
@@ -32,17 +54,20 @@ impl CleanupModule for ChromeModule {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        let Some(chrome) = &self.installation else {
+        let Some(browser) = &self.installation else {
             return vec![(
-                "Chrome".into(),
-                "Google Chrome was not found, and no Chrome data exists".into(),
+                self.spec.short.into(),
+                format!(
+                    "{} was not found, and no {} data exists",
+                    self.spec.name, self.spec.short
+                ),
             )];
         };
-        let app = chrome.app_bundle.as_ref().map_or_else(
+        let app = browser.app_bundle.as_ref().map_or_else(
             || "Not found (data from a previous installation exists)".to_string(),
             |p| p.display().to_string(),
         );
-        let profiles: Vec<String> = chrome.profiles.iter().map(|p| p.label()).collect();
+        let profiles: Vec<String> = browser.profiles.iter().map(|p| p.label()).collect();
         vec![
             ("Application".into(), app),
             (
@@ -57,26 +82,34 @@ impl CleanupModule for ChromeModule {
     }
 
     fn notes(&self) -> Vec<String> {
-        vec![
+        let mut notes = vec![
             "Bookmarks, passwords, history, cookies, extensions and profiles are never touched."
                 .into(),
-        ]
+        ];
+        if !self.spec.verified {
+            notes.push(format!(
+                "Support for {} is new and has not been checked on a real machine, so every file \
+                 is shown for review instead of being marked safe.",
+                self.spec.name
+            ));
+        }
+        notes
     }
 
     fn prepare_scan(&self) -> ScanSpec {
         match &self.installation {
-            Some(chrome) => {
-                ScanSpec::new(chrome.scan_targets(), Some(Box::new(chrome.classifier())))
-            }
+            Some(b) => ScanSpec::new(b.scan_targets(), Some(Box::new(b.classifier()))),
             None => ScanSpec::new(Vec::new(), None),
         }
     }
 
     fn active_warning(&self) -> Option<String> {
-        is_chrome_running().then(|| {
-            "Google Chrome is running. Removing cache files while Chrome is open may make it \
-             rebuild them or lose cached data it is using. Quit Chrome for best results."
-                .to_string()
+        let (name, short) = (self.spec.name, self.spec.short);
+        is_running(self.spec).then(|| {
+            format!(
+                "{name} is running. Removing cache files while {short} is open may make it \
+                 rebuild them or lose cached data it is using. Quit {short} for best results."
+            )
         })
     }
 }

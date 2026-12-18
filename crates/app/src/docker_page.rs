@@ -148,6 +148,16 @@ impl DockerPage {
         }
     }
 
+    /// Test helper: tick every acknowledgement in the open confirmation, so
+    /// "Remove permanently" is enabled.
+    #[cfg(test)]
+    pub fn ack_confirm_for_test(&mut self) {
+        if let Some(state) = &mut self.confirm {
+            state.review_ack = true;
+            state.irreversible_ack = true;
+        }
+    }
+
     /// Whether the list shows checkboxes and the action bar.
     pub fn is_selecting(&self) -> bool {
         self.select_mode

@@ -5,8 +5,12 @@ use super::*;
 impl ScanPage {
     pub(super) fn toggle_category(&mut self, cat: &str, on: bool) {
         if let Some(report) = &self.report {
+            let scope = self.app_scope.as_ref();
             for (c, s) in report.candidates.iter().zip(self.selected.iter_mut()) {
-                if c.category == cat && c.class.is_selectable() {
+                if c.category == cat
+                    && c.class.is_selectable()
+                    && scope.is_none_or(|sc| sc.shows(&c.target_root))
+                {
                     *s = on;
                 }
             }

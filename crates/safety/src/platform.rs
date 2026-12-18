@@ -48,6 +48,27 @@ pub fn home_dir() -> Option<PathBuf> {
     home.is_absolute().then_some(home)
 }
 
+/// The forms in which a home folder can appear in a path: as given, and
+/// resolved through symlinks when that differs (for example `/home` linked
+/// to `/var/home`).
+pub fn home_forms(home: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![home.to_path_buf()];
+    if let Ok(real) = canonicalize(home)
+        && real != home
+    {
+        forms.push(real);
+    }
+    forms
+}
+
+/// [`home_forms`] of the current user's home, computed once per process.
+// The forms are fixed for the process on first use; later changes to the
+// home variable or its symlinks are not seen.
+pub fn process_home_forms() -> &'static [PathBuf] {
+    static FORMS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    FORMS.get_or_init(|| home_dir().map(|h| home_forms(&h)).unwrap_or_default())
+}
+
 /// Per-user local application data (`%LOCALAPPDATA%` on Windows).
 pub fn local_app_data(home: &Path) -> PathBuf {
     match CURRENT {
@@ -291,6 +312,89 @@ pub fn can_remove_from(dir: &Path) -> bool {
     }
 }
 
+/// Renames `from` to `to` without ever replacing an existing `to`.
+///
+/// Fails with [`std::io::ErrorKind::AlreadyExists`] if anything is at `to`:
+/// a file, a directory or a (possibly dangling) symlink. The check and the
+/// move are one atomic OS call, so nothing created at `to` in between can be
+/// overwritten, unlike `std::fs::rename`, which replaces on every platform.
+///
+/// There is deliberately no fallback (such as a hard link followed by an
+/// unlink). Where the OS or file system lacks a no-replace rename, the call
+/// fails (`Unsupported`, `InvalidInput` or similar) and the caller must treat
+/// the move as not done.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_from = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let c_to = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: both pointers come from `CString`s that are valid,
+        // NUL-terminated and alive for the whole call; the kernel does not
+        // retain them.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) };
+        // SAFETY: as above; `AT_FDCWD` makes both paths resolve normally.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                c_from.as_ptr(),
+                libc::AT_FDCWD,
+                c_to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+            let w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            if w.contains(&0) {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            }
+            Ok(w.into_iter().chain(std::iter::once(0)).collect())
+        };
+        let (w_from, w_to) = (wide(from)?, wide(to)?);
+        // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the
+        // call. Flags 0 means no MOVEFILE_REPLACE_EXISTING and no
+        // MOVEFILE_COPY_ALLOWED: an existing target fails and a cross-volume
+        // move fails instead of copying.
+        let ok = unsafe { MoveFileExW(w_from.as_ptr(), w_to.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error().map(|c| c as u32) {
+            Some(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) => {
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            }
+            _ => Err(err),
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
 /// `fs::canonicalize`, minus Windows' verbatim `\\?\C:\` prefix so results
 /// compare equal to ordinary `C:\` paths (including the protection list).
 pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
@@ -345,4 +449,60 @@ pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
         o.mode(0o600);
     }
     o.open(path)
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    use std::fs;
+    use std::io::ErrorKind;
+
+    fn base() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize(tmp.path()).unwrap();
+        (tmp, base)
+    }
+
+    #[test]
+    fn moves_to_free_target() {
+        let (_t, b) = base();
+        fs::write(b.join("a"), b"a").unwrap();
+        rename_no_replace(&b.join("a"), &b.join("b")).unwrap();
+        assert!(!b.join("a").exists());
+        assert_eq!(fs::read(b.join("b")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn existing_file_target_is_kept() {
+        let (_t, b) = base();
+        fs::write(b.join("a"), b"a").unwrap();
+        fs::write(b.join("b"), b"b").unwrap();
+        let e = rename_no_replace(&b.join("a"), &b.join("b")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(b.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(b.join("b")).unwrap(), b"b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_target_is_kept() {
+        let (_t, b) = base();
+        fs::write(b.join("a"), b"a").unwrap();
+        std::os::unix::fs::symlink(b.join("missing"), b.join("link")).unwrap();
+        let e = rename_no_replace(&b.join("a"), &b.join("link")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(b.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read_link(b.join("link")).unwrap(), b.join("missing"));
+    }
+
+    #[test]
+    fn directory_target_is_not_replaced() {
+        let (_t, b) = base();
+        fs::write(b.join("a"), b"a").unwrap();
+        fs::create_dir(b.join("d")).unwrap();
+        fs::write(b.join("d/inner"), b"i").unwrap();
+        assert!(rename_no_replace(&b.join("a"), &b.join("d")).is_err());
+        assert_eq!(fs::read(b.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(b.join("d/inner")).unwrap(), b"i");
+    }
 }

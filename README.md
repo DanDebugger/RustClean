@@ -18,18 +18,18 @@ never purged by RustClean.
 | Module | What it cleans | Removal |
 |---|---|---|
 | **Junk Cleaner** | Third-party app caches, updater caches (ShipIt, `*-updater`), logs, crash reports, per-user temp files, `.dmg`/`.pkg`/`.xip` installers in `~/Downloads` | Trash / quarantine |
-| **App Caches** | Caches grouped **per app** (largest first): `~/Library/Caches`, sandboxed app containers (`~/Library/Containers/*/Data/Library/Caches`) and Electron app caches (Slack, VS Code, Discord… — `Cache`, `Code Cache`, `GPUCache`). On Windows: only Electron app caches in `%APPDATA%` (folders with Chromium's `Local State`); `%LOCALAPPDATA%` is not scanned because it mixes caches with app data. Tick an app to clear its whole cache; running apps → Review | Trash / quarantine |
-| **Browser Cleaner** | Google Chrome HTTP, code, GPU, shader and service-worker caches, temporary data, logs | Trash / quarantine |
+| **App Caches** | Caches grouped **per app** (largest first): `~/Library/Caches`, sandboxed app containers (`~/Library/Containers/*/Data/Library/Caches`) and Electron app caches (Slack, VS Code, Discord… — `Cache`, `Code Cache`, `GPUCache`). On Windows: only Electron app caches in `%APPDATA%` (folders with Chromium's `Local State`); `%LOCALAPPDATA%` is not scanned because it mixes caches with app data. Tick an app to clear its whole cache; running apps → Review. "Clear cache…" on an App Leftovers row opens this page for that app (only its Safe files in folders named for its bundle ID are pre-ticked) | Trash / quarantine |
+| **Browser Cleaner** | HTTP, code, GPU, shader and service-worker caches, logs (and, for Chrome only, temporary data) of Google Chrome and, on macOS, Microsoft Edge, Brave, Vivaldi, Chromium and Arc. One page per installed browser. Only Chrome is verified on a real machine: the others show every file as Review, never Safe, until a read-only `browser_dry_run` confirms their layout | Trash / quarantine |
 | **Developer Cleaner** | npm, Yarn, pnpm metadata, Cargo registry cache, Go build cache, Xcode DerivedData / device support, simulator caches, Gradle, Maven, pip, uv, Homebrew downloads, CocoaPods, Swift PM, Playwright browsers, node-gyp, TypeScript, Composer, Prisma | Trash / quarantine |
 | **Docker** | Stopped containers, unused images, unused build cache (only records neither in use nor shared, matching Docker's own estimate), and (opt-in) unused volumes — via the Docker Engine API (OrbStack, Docker Desktop, Colima, Rancher Desktop, `/var/run/docker.sock`, `DOCKER_HOST`) | Docker API, **irreversible** |
 
 | **Large Files** | Files over 500 MB in your own non-protected folders (Downloads, project folders…), grouped by type | Trash / quarantine (all Review) |
 | **Duplicate Finder** | Identical files ≥ 1 MB (size → partial → full BLAKE3); one copy per set is always kept | Trash / quarantine (all Review) |
 | **App Leftovers** (macOS) | Support files of apps no longer installed (`~/Library/Application Support`, Preferences, Logs, Saved State, HTTPStorages, WebKit) | Trash / quarantine (all Review) |
-| **Storage** | Read-only disk categories and a folder-size explorer | Read-only |
+| **Storage** | Read-only disk categories and a folder-size explorer. On macOS, a `~/Library/Caches` folder named for an installed app's bundle ID has "Clear cache…", which opens App Caches for that app (nothing is removed from Storage) | Read-only |
 | **Memory** | Live pressure, cache, compression, swap and top regular apps; confirmed polite quit on macOS | No file removal |
 | **Security** | One page with five tabs. *Overview*: signals worth a look (those about the same program shown together, the rest grouped by rule), what could not be read and the checks' limits. *Startup & processes*: everything that starts automatically and what is running, with an opt-in activity watch. *File scan*: RustClean's own on-demand scan of a file or folder you choose (a small built-in rule set: the harmless EICAR test file, risky script patterns, hidden executables). *System protection*: what your system reports about its own protections. *History*: the startup baseline, what you chose to ignore and a short timeline. No current malware database and no real-time protection; finding nothing does not mean there is nothing | The checks change nothing, and the only action on your files is moving a confirmed file-scan finding to restorable Quarantine (RustClean writes only its own security records). Files in protected folders (Documents, Desktop…) and database, VM-disk, Git or key-like files cannot be moved, and the button says why |
-| **Backup & Sync** | Placeholder (shown as *soon*); design not decided yet | — |
+| **Backup** | Copies folders you pick to a folder or drive you choose, checks every copy, and restores into a **new** folder (conflicts: skip, or keep both). Latest copy only (one set per computer and user; another computer's or user's set is restore-only), **not encrypted**, no network. Key, credential, database and VM-disk files are left out unless you include that item. Backup never deletes anything | Writes only inside the chosen folder and RustClean's own data; never replaces a file it did not write; never goes through the cleaner |
 | **Quarantine** | Earlier "Quarantine" cleanups: date, file count and size, with file names where the operation log still records them | Restore a whole session (never overwrites; conflicts are listed), or delete permanently (confirmed) |
 | **Cleanup history** | A record of what earlier cleanups moved, left alone or could not move, read from the operation log (newest first; previews hidden unless turned on) | Read-only: no restore, purge or delete here; it links to Quarantine |
 
@@ -50,7 +50,9 @@ empty the Trash or delete them from Quarantine.
 
 **Guards for personal files** (Large Files, Duplicates, App Leftovers):
 mounted folders (e.g. `~/OrbStack`, network shares) are never scanned;
-database, VM-disk and Git files are always Protected; app leftovers are
+database, VM-disk and Git files are always Protected (in every module, not
+only these three: the check is part of the base classifier and is repeated
+right before removal); app leftovers are
 listed only when no installed app *or command-line tool on PATH* from the
 same developer exists, folders that look like installations are skipped,
 and anything resembling keys, wallets or credentials is Protected.
@@ -68,7 +70,7 @@ The sidebar groups the pages:
 | Overview | Dashboard, Smart Scan |
 | Cleanup | Junk Cleaner, App Caches, Browser Cleaner, Developer Cleaner, Docker, Large Files, Duplicate Finder, App Leftovers |
 | Monitoring | Storage, Memory |
-| Protection | Security Center, Quarantine, Cleanup History |
+| Protection | Security Center, Backup, Quarantine, Cleanup History |
 | Application | Settings (preferences, what is protected, about) |
 
 It can be collapsed to an icon rail (remembered). Tools you hide in Settings
@@ -122,7 +124,7 @@ only changes how results are shown:
 |---|---|
 | Junk Cleaner | By category, with size, file count, safety mix and source folder |
 | App Caches | By app, largest first; apps found running are marked *In use* |
-| Browser Cleaner (Chrome only) | By profile, then cache type, with what is never removed (cookies, passwords, bookmarks, history, …) |
+| Browser Cleaner | One tab per installed browser; by profile, then cache type, with what is never removed (cookies, passwords, bookmarks, history, …) |
 | Developer Cleaner | By ecosystem (Rust, JavaScript, Apple, Python, Go, Java, Other), then tool. These are caches, not installed toolchains |
 | Large Files | A flat list with a file-kind filter |
 | App Leftovers | By bundle ID, with the kind of folder and why the app is considered uninstalled |
@@ -166,6 +168,7 @@ cargo test --workspace                  # unit tests
 
 # Headless, read-only checks against this machine (dry runs; nothing removed)
 cargo run -p rustclean-browser --example chrome_dry_run
+cargo run -p rustclean-browser --example browser_dry_run -- chrome   # or edge, brave, vivaldi, chromium, arc
 cargo run --release -p rustclean-junk --example junk_dry_run
 cargo run -p rustclean-containers --example docker_dry_run
 cargo run -p rustclean-monitor --example memory_live  # read-only, five seconds
@@ -178,7 +181,7 @@ cargo run -p rustclean-storage --example storage_overview # read-only, may take 
 crates/
   safety/      protected_paths.rs  validator.rs  quarantine.rs
   core/        scanner.rs  classifier.rs  recommend.rs  cleanup_plan.rs  cleaner.rs  module.rs  oplog.rs  oplog_reader.rs
-  browser/     chrome.rs  module.rs
+  browser/     spec.rs  engine.rs  chrome.rs  module.rs
   junk/        junk.rs  developer.rs  app_caches.rs  running_apps.rs
   containers/  endpoint.rs  classify.rs  lib.rs (scan / plan / execute)
   app/         main.rs  app.rs  shell.rs  navigation.rs  theme.rs  components/  scan_page/  docker_page.rs  docker_page/  dashboard.rs  smart_scan.rs  activity.rs
@@ -215,6 +218,15 @@ only pre-select; you still confirm, and removal stays reversible.
 single cycling button in the collapsed sidebar and on narrow windows); the
 choice is remembered.
 
+**Backup is separate from cleanup.** `crates/backup` never goes through the
+cleaner, writes only inside the folder you chose for that run and in
+RustClean's own data, and treats every manifest as untrusted (relative paths
+only, no `..`, drive prefixes, reserved names or symlinks; each file is
+written to a temporary name, hash-checked and placed without replacing
+anything). Backup state never changes a cleanup classification and never makes
+a file safe to remove, and the cleanup pages never mention it. Backups are not
+encrypted.
+
 Design notes: [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
 
 ## Safety model
@@ -224,7 +236,7 @@ Design notes: [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
 | Safe      | Known cache data                           | Yes                     |
 | Review    | Cache data with side effects (e.g. offline web-app data, crash reports) | Yes, with extra confirmation |
 | Unknown   | Unrecognised, or a symlink                 | No                      |
-| Protected | Protected location or Chrome user data     | No                      |
+| Protected | Protected location or browser user data    | No                      |
 
 Classifications combine to the most restrictive. Defence in depth:
 
@@ -233,13 +245,21 @@ Classifications combine to the most restrictive. Defence in depth:
    `~/Pictures`, `~/Movies`, `~/Music`, `~/Library/Keychains`,
    `~/Library/Mail`, iCloud Drive, RustClean's own data, plus `/`, `~` and any
    ancestor of these. Matching is case-insensitive (APFS default).
-2. **Chrome rules** (`browser::chrome`): only allowlisted cache paths inside
-   Chrome's user data are cleanable; bookmarks, passwords, history, cookies,
+2. **Browser rules** (`browser::engine`, one table of browsers in
+   `browser::spec`): only allowlisted cache paths inside the browser's user
+   data are cleanable; bookmarks, passwords, history, cookies,
    extensions, preferences, sessions, local storage etc. are always Protected.
    Only files are removed, never profile or user-data directories.
+   Beyond this, every module gets the same content guard
+   (`safety::content_guard`): database, VM-disk and Git files and
+   key/credential-like paths (including Firefox `logins.json`/`key4.db`, SSH/cloud/GnuPG folders, `.env`, `.netrc`, `.npmrc`, Terraform state and Chromium `Login Data`/`Cookies`) are
+   Protected wherever they appear, so a cache folder that happens to hold a
+   `.sqlite` or `.db` file never offers it.
+   Key/credential words are matched in the path below your home folder (a user name such as `keysmith` does not protect everything; maintainer sign-off 2026-12-18); database, VM, Git and credential-file rules match the whole path.
 3. **Re-validation before removal** (`safety::validator`): absolute and
    normalised path; not a symlink; regular file; real path (symlinked parents
-   resolved) inside an approved scan root and not protected; unchanged since the
+   resolved) inside an approved scan root and not protected (including the
+   content guard above); unchanged since the
    scan (size, mtime, inode, device); not immutable/append-only; parent
    writable. Failures are skipped, never forced.
 4. **Live warnings**: Chrome running, or build tools (cargo, npm, xcodebuild,
@@ -355,6 +375,7 @@ creation, Windows path canonicalisation).
 | Trash | `NSFileManager` | freedesktop Trash | Recycle Bin |
 | Junk | `~/Library/Caches`, Logs, crash reports, `$TMPDIR` | `~/.cache` (never shared `/tmp`) | crash dumps, DirectX shader cache, INetCache, `%TEMP%` |
 | Chrome | ✅ | `~/.config/google-chrome`, `~/.cache/google-chrome` | `%LOCALAPPDATA%\Google\Chrome\User Data` |
+| Edge, Brave, Vivaldi, Chromium, Arc | ✅ macOS only, unverified (Review only) | not supported | not supported |
 | Developer caches | ✅ | ✅ (XDG paths) | ✅ (`%LOCALAPPDATA%` paths, NuGet) |
 | Docker | OrbStack, Docker Desktop, Colima, Rancher | rootless, Podman, Docker Desktop, `/var/run/docker.sock` | named pipe `\\.\pipe\docker_engine` |
 | Persistence audit | LaunchAgents/Daemons | XDG autostart, systemd user units | Startup folder, Run/RunOnce keys |

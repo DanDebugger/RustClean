@@ -10,7 +10,7 @@ Read order for a change: the card for the type you touch, then its **If you chan
 | leftover | present but not the main path |
 | ghost | named or filed, not wired |
 
-The v0.2 work in the working tree (`crates/monitor`, `app::prefs`, `app::motion`, `storage::overview`, `security::local_scan`, `security::process_audit`) is uncommitted and under development. Cards for it are stubs marked `universe: ghost` until it lands. See [docs/PROPOSAL_v0.2.md](../docs/PROPOSAL_v0.2.md).
+The v0.2 work (`crates/monitor`, `app::prefs`, `app::motion`, `app::palette`, `app::shortcuts`, `storage::overview`, `security::local_scan`, `security::process_audit`) shipped in v0.2.0 (`c63043a`) and is `universe: live`. Its design is in [docs/SYSTEM_DESIGN.md](../docs/SYSTEM_DESIGN.md).
 
 ## Status
 

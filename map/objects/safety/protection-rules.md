@@ -26,7 +26,7 @@ Citations: `crates/safety/src/protected_paths.rs:10`, `:48`, `:66`
 ## Connected to
 
 - **owned-by:** [PathValidator](path-validator.md), [BaseClassifier](../scanning/classifier.md)
-- **looks-like-but-is-not:** `storage::DataFileClassifier` and `apps::SensitiveClassifier`, which mark content-based Protected files by type, not by location
+- **looks-like-but-is-not:** [content guard](content-guard.md) (and the `storage::DataFileClassifier` / `apps::SensitiveClassifier` wrappers), which mark Protected files by type and name, not by location
 
 ## If you change this
 

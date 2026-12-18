@@ -1,29 +1,26 @@
-//! Google Chrome detection and cache analysis.
+//! Google Chrome: the first entry of the browser table.
 //!
-//! Protection model, from outermost to innermost:
-//!
-//! 1. Only explicitly known cache locations become scan targets.
-//! 2. Inside Chrome's user-data directory, [`ChromeClassifier`] allowlists
-//!    those same cache locations; anything else is `Unknown`.
-//! 3. A denylist of user-data names (bookmarks, passwords, history,
-//!    cookies, extensions, preferences, ...) is always `Protected`, even if
-//!    it somehow appears inside a cache location.
-//! 4. Only regular files are ever removed, so profile directories and the
-//!    user-data directory itself are never deleted.
+//! The scan, classifier and protected-name list are shared with every other
+//! browser (see `engine`); this module keeps Chrome's own paths and the
+//! Chrome-named wrappers the rest of the workspace uses.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use rustclean_core::{Classification, Classifier, SafetyClass, ScanTarget};
+use rustclean_core::ScanTarget;
 use rustclean_safety::{Os, platform};
 
-pub const HTTP_CACHE: &str = "HTTP cache";
-pub const CODE_CACHE: &str = "Code cache";
-pub const GPU_CACHE: &str = "GPU cache";
-pub const SHADER_CACHE: &str = "Shader cache";
-pub const SERVICE_WORKER_CACHE: &str = "Service worker cache";
-pub const TEMPORARY: &str = "Temporary browser data";
-pub const LOGS: &str = "Browser logs";
+use crate::engine::{self, BrowserInstallation};
+pub use crate::engine::{
+    CODE_CACHE, GPU_CACHE, HTTP_CACHE, LOGS, SERVICE_WORKER_CACHE, SHADER_CACHE, TEMPORARY,
+    is_profile_dir_name,
+};
+use crate::spec::CHROME;
+
+// Used by the tests below through `super::*` (they do not run on Windows).
+#[cfg(all(test, not(windows)))]
+use rustclean_core::{Classifier, SafetyClass};
+#[cfg(all(test, not(windows)))]
+use std::fs;
 
 /// The main browser process name (helpers are "Google Chrome Helper ...").
 pub const CHROME_PROCESS_NAME: &str = if cfg!(target_os = "macos") {
@@ -61,7 +58,7 @@ fn xdg_config(home: &Path) -> PathBuf {
 }
 
 /// Where the browser itself may be installed.
-fn install_candidates(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn install_candidates(home: &Path) -> Vec<PathBuf> {
     match platform::CURRENT {
         Os::MacOs => vec![
             PathBuf::from("/Applications/Google Chrome.app"),
@@ -84,107 +81,11 @@ fn install_candidates(home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Cache locations relative to a profile directory inside the user-data dir.
-const PROFILE_CACHES: &[(&str, &str, SafetyClass)] = &[
-    ("Cache", HTTP_CACHE, SafetyClass::Safe),
-    ("Code Cache", CODE_CACHE, SafetyClass::Safe),
-    ("GPUCache", GPU_CACHE, SafetyClass::Safe),
-    ("DawnCache", GPU_CACHE, SafetyClass::Safe),
-    ("DawnGraphiteCache", GPU_CACHE, SafetyClass::Safe),
-    ("DawnWebGPUCache", GPU_CACHE, SafetyClass::Safe),
-    // Offline data for web apps; removing it can break offline use until
-    // the site is revisited, so it needs review.
-    (
-        "Service Worker/CacheStorage",
-        SERVICE_WORKER_CACHE,
-        SafetyClass::Review,
-    ),
-    (
-        "Service Worker/ScriptCache",
-        SERVICE_WORKER_CACHE,
-        SafetyClass::Review,
-    ),
-];
-
-/// Cache locations relative to the user-data directory root.
-const ROOT_CACHES: &[(&str, &str, SafetyClass)] = &[
-    ("ShaderCache", SHADER_CACHE, SafetyClass::Safe),
-    ("GrShaderCache", SHADER_CACHE, SafetyClass::Safe),
-    ("GraphiteDawnCache", SHADER_CACHE, SafetyClass::Safe),
-    ("chrome_debug.log", LOGS, SafetyClass::Safe),
-    // Crash reports may be useful for diagnosing problems.
-    ("Crashpad/completed", LOGS, SafetyClass::Review),
-];
-
-/// Names inside Chrome's data that must never be removed. Matched
-/// case-insensitively against every path component (SQLite `-journal` and
-/// `-wal` siblings included).
-const PROTECTED_NAMES: &[&str] = &[
-    "Bookmarks",
-    "Bookmarks.bak",
-    "Login Data",
-    "Login Data For Account",
-    "History",
-    "Archived History",
-    "Cookies",
-    "Extension Cookies",
-    "Network",
-    "Extensions",
-    "Extension State",
-    "Extension Rules",
-    "Extension Scripts",
-    "Local Extension Settings",
-    "Sync Extension Settings",
-    "Managed Extension Settings",
-    "Preferences",
-    "Secure Preferences",
-    "Local State",
-    "Web Data",
-    "Sessions",
-    "Current Session",
-    "Last Session",
-    "Local Storage",
-    "Session Storage",
-    "IndexedDB",
-    "Sync Data",
-    "Favicons",
-    "Top Sites",
-    "Shortcuts",
-    "Visited Links",
-    "Accounts",
-    "Account Web Data",
-];
-
-fn is_protected_name(name: &str) -> bool {
-    let base = name
-        .strip_suffix("-journal")
-        .or_else(|| name.strip_suffix("-wal"))
-        .or_else(|| name.strip_suffix("-shm"))
-        .unwrap_or(name);
-    PROTECTED_NAMES.iter().any(|p| p.eq_ignore_ascii_case(base))
-}
-
 /// A Chrome profile ("Default", "Profile 1", ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChromeProfile {
-    /// Directory name, e.g. "Profile 1".
-    pub dir_name: String,
-    /// Name shown in Chrome, read from `Local State` if available.
-    pub display_name: Option<String>,
-    /// `<user data>/<dir_name>`
-    pub data_dir: PathBuf,
-    /// `~/Library/Caches/Google/Chrome/<dir_name>`
-    pub cache_dir: PathBuf,
-}
+pub type ChromeProfile = engine::BrowserProfile;
 
-impl ChromeProfile {
-    pub fn label(&self) -> String {
-        match &self.display_name {
-            Some(name) if name != &self.dir_name => format!("{name} ({})", self.dir_name),
-            _ => self.dir_name.clone(),
-        }
-    }
-}
+/// Domain classifier enforcing Chrome's protection rules.
+pub type ChromeClassifier = engine::BrowserClassifier;
 
 #[derive(Debug, Clone)]
 pub struct ChromeInstallation {
@@ -195,209 +96,37 @@ pub struct ChromeInstallation {
     pub profiles: Vec<ChromeProfile>,
 }
 
-fn is_profile_dir_name(name: &str) -> bool {
-    name == "Default"
-        || name == "Guest Profile"
-        || name == "System Profile"
-        || name
-            .strip_prefix("Profile ")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 impl ChromeInstallation {
     /// Detects Chrome for the user with the given home directory. Returns
     /// `None` when neither the app bundle nor any Chrome data exists.
     pub fn detect(home: &Path) -> Option<Self> {
-        let app_bundle = install_candidates(home).into_iter().find(|p| p.exists());
-        let user_data_dir = user_data_dir(home);
-        let cache_dir = cache_dir(home);
-        if app_bundle.is_none() && !user_data_dir.is_dir() && !cache_dir.is_dir() {
-            return None;
-        }
-        let profiles = detect_profiles(&user_data_dir, &cache_dir);
-        Some(Self {
-            app_bundle,
-            user_data_dir,
-            cache_dir,
-            profiles,
+        BrowserInstallation::detect(&CHROME, home).map(|b| Self {
+            app_bundle: b.app_bundle,
+            user_data_dir: b.user_data_dir,
+            cache_dir: b.cache_dir,
+            profiles: b.profiles,
         })
     }
 
     /// Scan targets covering every known Chrome cache location. Only
     /// returns locations; existence is checked by the scanner.
     pub fn scan_targets(&self) -> Vec<ScanTarget> {
-        let mut targets = Vec::new();
-        for p in &self.profiles {
-            let label = p.label();
-            // HTTP and code caches live in the platform cache directory
-            // (inside the profile on Windows).
-            targets.push(
-                ScanTarget::new(HTTP_CACHE, p.cache_dir.join("Cache"), SafetyClass::Safe)
-                    .with_context(&label),
-            );
-            targets.push(
-                ScanTarget::new(
-                    CODE_CACHE,
-                    p.cache_dir.join("Code Cache"),
-                    SafetyClass::Safe,
-                )
-                .with_context(&label),
-            );
-            for (rel, category, class) in PROFILE_CACHES {
-                targets.push(
-                    ScanTarget::new(*category, p.data_dir.join(rel), *class).with_context(&label),
-                );
-            }
-            // Anything else under the profile's cache directory is
-            // temporary by convention, but unrecognised: review it. Not on
-            // Windows, where that directory is the profile itself.
-            let separate_cache_dir = self.cache_dir != self.user_data_dir;
-            if let Some(entries) = separate_cache_dir
-                .then(|| fs::read_dir(&p.cache_dir).ok())
-                .flatten()
-            {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name == "Cache" || name == "Code Cache" {
-                        continue;
-                    }
-                    targets.push(
-                        ScanTarget::new(TEMPORARY, entry.path(), SafetyClass::Review)
-                            .with_context(&label),
-                    );
-                }
-            }
-        }
-        for (rel, category, class) in ROOT_CACHES {
-            targets.push(ScanTarget::new(
-                *category,
-                self.user_data_dir.join(rel),
-                *class,
-            ));
-        }
-        targets
+        engine::scan_targets(
+            &CHROME,
+            &self.user_data_dir,
+            &self.cache_dir,
+            &self.profiles,
+        )
     }
 
     pub fn classifier(&self) -> ChromeClassifier {
-        ChromeClassifier {
-            user_data_dir: self.user_data_dir.clone(),
-            cache_dir: self.cache_dir.clone(),
-        }
-    }
-}
-
-fn detect_profiles(user_data_dir: &Path, cache_dir: &Path) -> Vec<ChromeProfile> {
-    let display_names = read_profile_names(user_data_dir);
-    let mut names: Vec<String> = [user_data_dir, cache_dir]
-        .iter()
-        .filter_map(|d| fs::read_dir(d).ok())
-        .flat_map(|it| it.flatten())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| is_profile_dir_name(n))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-        .into_iter()
-        .map(|dir_name| ChromeProfile {
-            display_name: display_names.get(&dir_name).cloned(),
-            data_dir: user_data_dir.join(&dir_name),
-            cache_dir: cache_dir.join(&dir_name),
-            dir_name,
-        })
-        .collect()
-}
-
-/// Reads profile display names from `Local State` (read-only, best effort).
-fn read_profile_names(user_data_dir: &Path) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    let Ok(text) = fs::read_to_string(user_data_dir.join("Local State")) else {
-        return out;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        tracing::debug!("could not parse Chrome Local State");
-        return out;
-    };
-    if let Some(cache) = json
-        .pointer("/profile/info_cache")
-        .and_then(|v| v.as_object())
-    {
-        for (dir, info) in cache {
-            if let Some(name) = info.get("name").and_then(|n| n.as_str()) {
-                out.insert(dir.clone(), name.to_string());
-            }
-        }
-    }
-    out
-}
-
-/// Domain classifier enforcing Chrome's protection rules.
-pub struct ChromeClassifier {
-    user_data_dir: PathBuf,
-    cache_dir: PathBuf,
-}
-
-impl ChromeClassifier {
-    fn is_allowlisted_in_user_data(rel: &Path) -> bool {
-        let mut comps = rel.components();
-        let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
-            return false;
-        };
-        if ROOT_CACHES.iter().any(|(p, _, _)| rel.starts_with(p)) {
-            return true;
-        }
-        if is_profile_dir_name(first) {
-            let inside = comps.as_path();
-            return PROFILE_CACHES
-                .iter()
-                .any(|(p, _, _)| inside.starts_with(p) && inside != Path::new(p));
-        }
-        false
-    }
-}
-
-impl Classifier for ChromeClassifier {
-    fn classify(&self, path: &Path, _is_symlink: bool, target: &ScanTarget) -> Classification {
-        let (base, in_user_data) = if let Ok(rel) = path.strip_prefix(&self.user_data_dir) {
-            (rel, true)
-        } else if let Ok(rel) = path.strip_prefix(&self.cache_dir) {
-            (rel, false)
-        } else {
-            return Classification::new(
-                SafetyClass::Unknown,
-                "not inside a Chrome data location".to_string(),
-            );
-        };
-
-        if let Some(name) = base
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .find(|n| is_protected_name(n))
-        {
-            return Classification::new(
-                SafetyClass::Protected,
-                format!("Chrome user data ({name}) is never removed"),
-            );
-        }
-        if in_user_data && !Self::is_allowlisted_in_user_data(base) {
-            return Classification::new(
-                SafetyClass::Unknown,
-                "not a recognised Chrome cache location".to_string(),
-            );
-        }
-        Classification::new(target.default_class, None)
+        ChromeClassifier::new(&CHROME, self.user_data_dir.clone(), self.cache_dir.clone())
     }
 }
 
 /// Whether the main Google Chrome process is running for any user.
 pub fn is_chrome_running() -> bool {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    sys.processes()
-        .values()
-        .any(|p| p.name() == CHROME_PROCESS_NAME)
+    engine::is_process_running(CHROME_PROCESS_NAME)
 }
 
 // Fixtures model the macOS/Linux layout (separate cache directory).
@@ -608,5 +337,37 @@ mod tests {
         ] {
             assert!(!is_profile_dir_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn rule_6_guard_protects_data_and_credential_files_inside_cache_targets() {
+        let f = fake_home();
+        let cd = cache_dir(&f.home);
+        let guarded = [
+            "Default/Cache/Cache_Data/index.sqlite",
+            "Default/Code Cache/js/credentials.json",
+            "Default/Cache/Cache_Data/logins.json",
+            "Default/Cache/Cache_Data/disk.vmdk",
+        ];
+        for g in guarded {
+            write(&cd.join(g), 10);
+        }
+        let (_chrome, report) = scan(&f.home);
+        for g in guarded {
+            let c = report
+                .candidates
+                .iter()
+                .find(|c| c.path == cd.join(g))
+                .unwrap_or_else(|| panic!("{g} missing"));
+            assert_eq!(c.class, SafetyClass::Protected, "{g}");
+            assert!(c.reason.is_some(), "{g}");
+        }
+        // The plain cache file next to them is still cleanable.
+        let c = report
+            .candidates
+            .iter()
+            .find(|c| c.path == cd.join("Default/Cache/Cache_Data/f_000001"))
+            .unwrap();
+        assert_eq!(c.class, SafetyClass::Safe);
     }
 }

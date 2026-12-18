@@ -469,4 +469,39 @@ mod tests {
             ]
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn rule_6_guard_protects_data_and_credential_files_in_developer_caches() {
+        use rustclean_core::{CleanupPlan, Progress, RemovalMethod, Scanner};
+        use rustclean_safety::ProtectionRules;
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = platform::canonicalize(tmp.path()).unwrap();
+        let cache = home.join(".npm/_cacache/content-v2/sha512/ab");
+        let guarded = ["x.sqlite", "id_rsa", "credentials.json", "disk.qcow2"];
+        fs::create_dir_all(&cache).unwrap();
+        for name in guarded.iter().chain(["cd"].iter()) {
+            fs::write(cache.join(name), b"x").unwrap();
+        }
+        let m = DeveloperModule::new(home.clone());
+        let report = Scanner::new(ProtectionRules::for_home(&home)).scan(
+            m.targets(),
+            None,
+            &Progress::new(),
+        );
+        for g in guarded {
+            let c = report
+                .candidates
+                .iter()
+                .find(|c| c.path.ends_with(g))
+                .unwrap_or_else(|| panic!("{g} missing"));
+            assert_eq!(c.class, SafetyClass::Protected, "{g}");
+            assert!(c.reason.is_some(), "{g}");
+        }
+        let plan =
+            CleanupPlan::from_selection(report.candidates.iter(), RemovalMethod::Trash, true);
+        let planned: Vec<_> = plan.items().iter().map(|i| i.path.clone()).collect();
+        assert_eq!(planned, vec![cache.join("cd")]);
+    }
 }

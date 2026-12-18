@@ -3266,6 +3266,7 @@ dependencies = [
  "embed-resource",
  "libc",
  "rustclean-apps",
+ "rustclean-backup",
  "rustclean-browser",
  "rustclean-containers",
  "rustclean-core",
@@ -3291,6 +3292,24 @@ dependencies = [
  "rustclean-safety",
  "sysinfo",
  "tempfile",
+]
+
+[[package]]
+name = "rustclean-backup"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rustclean-core",
+ "rustclean-safety",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3379,6 +3398,7 @@ dependencies = [
  "tracing",
  "trash",
  "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

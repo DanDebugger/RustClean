@@ -2,6 +2,7 @@
 //! drive Chrome, junk and developer cleanup through one flow.
 
 use crate::classifier::Classifier;
+use crate::cleanup_plan::PlannedItem;
 use crate::scanner::ScanTarget;
 
 use crate::Progress;
@@ -52,4 +53,15 @@ pub trait CleanupModule: Send {
     /// running). Checked periodically and again immediately before a real
     /// cleanup; when present the user must acknowledge it.
     fn active_warning(&self) -> Option<String>;
+
+    /// Like [`active_warning`](Self::active_warning), but for the files of a
+    /// concrete plan, e.g. "Slack is running" when the plan holds Slack's
+    /// caches. Used while a cleanup confirmation is open and again right
+    /// before a real cleanup. The default ignores the plan; modules whose
+    /// risk depends on which files are selected override it. It must never
+    /// block or fail the cleanup: when it cannot tell, it returns `None`.
+    fn active_warning_for(&self, items: &[PlannedItem]) -> Option<String> {
+        let _ = items;
+        self.active_warning()
+    }
 }

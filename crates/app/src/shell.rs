@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_is_labelled_and_backup_is_not_offered() {
+    fn every_page_in_the_navigation_is_labelled() {
         let (_tmp, home) = home(&everything());
         let h = app(&home, (1280.0, 860.0));
         for page in navigation::all_pages() {

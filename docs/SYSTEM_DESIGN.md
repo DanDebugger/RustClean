@@ -62,7 +62,7 @@ change a type or flow, update its card and this file in the same change
 │ CleanupModule implementations               │         │ safety: PathValidator,      │
 │  junk::{JunkModule, DeveloperModule,        │         │  TrashRemover,              │
 │         AppCachesModule ← new}              │         │  QuarantineRemover,         │
-│  browser::ChromeModule  apps::Leftovers     │         │  ProtectionRules            │
+│  browser::BrowserModule apps::Leftovers     │         │  ProtectionRules            │
 │  storage::LargeFiles    duplicates::…       │         └─────────────────────────────┘
 └─────────────────────────────────────────────┘
 ```
@@ -290,9 +290,29 @@ Invariants (the rules themselves are in the *Safety rules* section of
    get an `ApprovedPlan`. See [ApprovedPlan](../map/objects/safety/approved-plan.md).
 4. **Time-of-check re-validation** (rule 3): a changed or out-of-root file is
    *skipped*, never forced. See [PathValidator](../map/objects/safety/path-validator.md).
-5. **Partial failure is safe** (rule 5): a cancelled or failed run leaves a
+5. **Protected stays protected for every module** (rule 6): database, VM,
+   Git and credential-like paths (SSH, cloud and GnuPG folders, `.env`, `.netrc`, `.npmrc`, Terraform state, Chromium `Login Data`/`Cookies`, SQLite journals) are matched by `safety::content_guard`. Key/credential words are matched
+   below the home folder only (maintainer sign-off 2026-12-18); database, VM,
+   Git and credential-file rules match the whole path.
+   `core::BaseClassifier` applies it to every scan and `PathValidator`
+   re-applies it (lexically and on the resolved path) before removal, so a
+   new module cannot forget it. See
+   [content guard](../map/objects/safety/content-guard.md).
+6. **Partial failure is safe** (rule 5): a cancelled or failed run leaves a
    consistent state, and the completion screen plus the operation log say what
    happened. See [Cleaner](../map/objects/safety/cleaner.md).
+7. **Quarantine moves and restores never replace anything.** Both use
+   `platform::rename_no_replace` (one atomic OS call: `renamex_np` with
+   `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux,
+   `MoveFileExW` without replace on Windows). A file, directory or link that
+   appears at the target at any moment is a *conflict*: the quarantined copy
+   and its manifest entry stay. Restore also refuses (item `failed`, still in
+   quarantine) if a folder below the home folder on its path is now a symlink,
+   checked before any folder is created and again just before the move, and
+   re-checks protection on the resolved path. Links above the home folder
+   (such as macOS `/var`) are fine. There is no fallback: on a file system
+   without no-replace rename the move fails closed and the file stays where it
+   is. See [Remover](../map/objects/safety/remover.md).
 
 ## 4. Feature: App Caches (per-app cache clearing)
 
@@ -338,6 +358,85 @@ and the completion screen reports them.
 **Permissions.** On macOS 14+, reading other apps' containers can trigger
 the system's "access data from other apps" prompt. If the user declines,
 those folders become scan issues and are hidden. Nothing else changes.
+
+**Per-app "Clear cache" (App Leftovers entry).** Each App Leftovers row has a
+"Clear cache…" button (macOS). It opens App Caches limited to that app. There is no new module,
+classifier or removal path: the scope only hides files and pre-ticks some,
+and everything still goes through the normal confirmation and `Cleaner`.
+
+* `AppCachesModule::roots_for(&AppKey) -> AppMatch { exact, by_name }`
+  (`crates/junk/src/app_scope.rs`) is built on `targets_with_owners()`, the
+  source the scan and the running-app warning use. *Exact* roots are folders
+  whose own name is the app's bundle id (case-insensitive, with the updater
+  suffixes `.ShipIt`, `-updater`, `_updater`, `.updater`, or `<id>.helper`),
+  and its container caches. *By name* roots are listed under the app's name
+  only; roots that carry a different bundle id are left out. There is no
+  prefix or vendor guessing. The name passed in is the one
+  `rustclean_apps::installed_apps` reports (`CFBundleName`, e.g. "Code" for
+  VS Code), not a display string; an app that is no longer installed has no
+  name, so it only gets exact roots.
+* `ScanPage` keeps an `AppCacheScope` (exact, by-name, label). The hand-off
+  (`open_app_caches` in `app.rs`) always starts a fresh scan, so the
+  running-app snapshot is current. It is refused while App Caches is busy,
+  and the button is disabled with "Turn on Junk Cleaner in Settings" when
+  that page is hidden. The scope waits as `pending_scope` and takes effect
+  when the scan finishes, after the selection reset. A cancelled, crashed or
+  unstartable scan drops it.
+* The list shows only files under the scope's roots. Only **Safe** files under
+  **exact** roots are pre-ticked. By-name roots are shown unticked, tagged
+  "Matched by name only". Review files are never pre-ticked. Protected stays
+  Protected (database, key, credential and `-journal` files in a cache are
+  never offered).
+* Both places that build the plan from the selection (`open_confirm` and
+  `exclude_from_confirm`) read it through `scoped_selection`, so a tick on a
+  file the scope hides can never reach the plan. The running-app warning for
+  the plan names only the apps that own the planned files.
+* "Show all apps" leaves the scope and clears the selection. A rescan keeps
+  the scope. There is no command-palette action for it.
+
+**Storage entry (macOS).** In the Storage folder explorer, a row gets "Clear
+cache…" only when it is a direct, real (not linked) folder of the user cache
+directory (`~/Library/Caches`) whose name equals, ignoring case, the bundle id
+of exactly one installed app (`cache_owner` in `crates/app/src/storage_page.rs`).
+Name-only folders, orphans, `.ShipIt` and `.helper` folders, two installed
+copies of one id, `~/Library/Containers` rows and every other folder get no
+button. The mapping is computed once per listing, in the analysis job (it reads
+the installed apps), never per frame. The button only sets a request; `app.rs`
+takes it and runs the same hand-off as App Leftovers (`open_app_caches`), always
+as a fresh scoped scan. If it cannot start (hidden, busy, or the scan did not
+start) the page shows a plain notice. Storage sizes are not refreshed after a
+cleanup until "Analyze again". Storage stays read-only and has no palette action.
+* If the app is uninstalled between the scan and the confirmation, the
+  `Cleaner` skips the missing files and the completion screen reports them.
+
+## 4b. Feature: Browser Cleaner (Chromium family)
+
+One table, `browser::spec::SPECS`, lists the supported browsers; Chrome is
+entry 0. Each `BrowserSpec` holds where the browser keeps its data and caches,
+where it installs, its main process name and whether its layout is `verified`.
+Detection, scan targets, the classifier and the protected-name list are
+shared (`browser::engine`), so a name protected for one browser is protected
+for all of them. The app builds one `BrowserModule` and one page per detected
+browser, all under the single "browser" feature (saved preferences keep
+working); the Browser Cleaner page shows a tab per browser. Smart Scan shows
+one summed row; the Storage page adds every detected browser's cache roots.
+
+* Chrome is verified on a real machine and behaves exactly as before; a
+  golden test (`crates/browser/tests/chrome_golden.rs`) compares its targets
+  and scan output.
+* Edge, Brave, Vivaldi, Chromium and Arc (macOS only; Linux and Windows are
+  not supported for them) are unverified: their paths come from public
+  documentation. Every target and every candidate is raised to at least
+  Review with an explanation, never Safe, until a read-only
+  `browser_dry_run -- <id>` on a machine with that browser confirms the layout.
+  Then set `verified: true`.
+* The Review-only "Temporary browser data" sweep (unrecognised folders under
+  a profile's cache directory) is Chrome only; an unknown fork-specific
+  folder (for example Arc's sidebar data) is therefore never offered.
+* Junk skips these browsers' cache folders (`other_module_caches`) and App
+  Caches already skips their app-data folders, so no file is counted twice.
+* The running warning matches the browser's exact main process name; helper
+  processes do not count.
 
 ## 5. Feature: file details ("what exactly am I deleting?")
 
@@ -480,6 +579,66 @@ with `File::open`, and the page holds no `Remover`, `ApprovedPlan` or `Cleaner`.
   restore uses the quarantine manifest.
 * Map card: [OperationLog](../map/objects/safety/operation-log.md).
 
+## 8c. Feature: Backup (local)
+
+Crate `rustclean-backup`, page `app::backup_page` (Protection group). It
+copies folders the user picks to a folder the user picks (usually an external
+drive), checks the copies and restores into a new folder. It is separate from
+cleanup on purpose: it never goes through `core::Cleaner`, and cleanup never
+reads it (rules 11 and 12).
+
+* **Layout on the drive.** `<destination>/RustClean Backup/Latest (<id>)/files/<label>/<path>`
+  plus `manifest.json` (schema 1: relative path, size, mtime, BLAKE3, kind,
+  mode, link text; set: created, app version, owner id, root labels,
+  `complete`, `encryption: null`). Latest copy only: one set per computer and
+  user, updated in place.
+* **Owner.** Each computer and user has a random id in RustClean's data folder
+  (`backup/owner-id`), recorded in every manifest it writes and used in the set
+  name, so two computers can share one drive. A set owned by someone else, or
+  written before sets had an owner, is never written to: the engine refuses
+  with "This backup on the drive belongs to another computer or user." Such
+  sets can still be checked and restored from, and the page marks them
+  "restore only". Resetting RustClean's data gives a new id, so the old set
+  becomes restore-only.
+* **Stale previews.** Every change to the folders, an opt-in or the
+  destination bumps a generation counter; a preview made for an older one is
+  dropped when it arrives and cannot be run.
+* **Lifecycle.** `plan` (read-only) -> preview in the UI -> `run` -> `verify_set`.
+  Each file is hashed while it is copied to a temporary name in the destination
+  folder, synced, then placed with `rename_no_replace`. Incremental by size and
+  time, then hash. The only overwrite is RustClean's own earlier copy that the
+  manifest records and that still matches it; a foreign file is a conflict.
+  Symlinks are recorded as text, never followed or recreated. FAT32 files over
+  4 GiB are skipped and reported. A cancel or a drive failure leaves the
+  manifest marked incomplete and no partial file under a final name.
+* **Sensitive items.** Key, credential, database and VM-disk files (the
+  `safety::content_guard` patterns plus a backup-only list) are left out and
+  shown under "Not backed up" with the reason. Each can be included by a
+  per-item opt-in behind a warning and an acknowledgement; there is no
+  "include everything in this folder" choice.
+* **Opt-ins are per drive.** An opt-in is stored with the destination it was confirmed for: its canonical path and a random drive id kept in `<destination>/RustClean Backup/drive-id` (created only by a real run, never through a link). A new or different drive, even one mounted at the same path, asks again, and the plan reports the item as left out for a different drive. Before the first run the opt-in is keyed by path and bound to the id afterwards. A damaged, missing or linked id means no opt-ins. Opt-ins saved by older versions are dropped.
+* **Restore.** Manifests are untrusted (see rule 11). Restore goes into a new
+  folder by default; the conflict policy is skip (default) or keep both
+  (" (restored)" added to the name). Nothing is replaced and nothing is moved
+  to the Trash. Links are not recreated.
+* **Drives.** `volumes.rs` lists mounted disks with `sysinfo` as a suggestion
+  only: read-only volumes are not offered; the system volume and the volume
+  holding a picked folder are marked "not an external drive"; FAT32 and exFAT
+  get notes. Detection runs on a worker thread with a time limit and writes
+  nothing. Any folder can be typed instead.
+* **UI.** One scrolling page of cards, responsive like the cleanup pages.
+  Backup, check and restore run on worker threads with progress and Cancel and
+  repaint only while they run. The command palette only offers "Go to
+  Backup"; there is no backup, restore or opt-in action in it.
+* **State.** The selection is `selection.json` under the app data folder (a
+  damaged file is reported and only set aside on request). The run log is
+  `backup.jsonl` in the log folder; it is not merged into Cleanup history.
+  The page shows the last run in the session and the latest set found on the
+  drive.
+* **Limits.** No encryption, no versions, no restore to the original place, no
+  cloud. Read-only check: `cargo run -p rustclean-backup --example backup_dry_run -- <folder>`.
+* Map card: [backup](../map/objects/modules/backup.md).
+
 ## 9. Fixed defects
 
 | Defect | Cause | Fix |
@@ -508,6 +667,7 @@ with `File::open`, and the page holds no `Remover`, `ApprovedPlan` or `Cleaner`.
 | Cancel during a scan | The partial report is discarded; previous results and selection stay |
 | Kept duplicate gone or changed since the scan | Its set is left in place, with the reason; other sets are cleaned |
 | Cancel during cleanup | Remaining items reported as *not attempted*; what was moved stays restorable |
+| File system lacks no-replace rename (some network/FUSE mounts) | Quarantine and restore of that item fail with the OS error; the file stays where it was (or in quarantine); nothing is overwritten or copied |
 | Trash unavailable | The per-item failure is reported; nothing is deleted outright |
 | Crash of a worker thread | The job reports a crash; the UI asks for a rescan; the operation log has what was processed |
 
@@ -530,7 +690,7 @@ with `File::open`, and the page holds no `Remover`, `ApprovedPlan` or `Cleaner`.
   group, category and bulk actions never select locked files or every copy of
   a duplicate set; hidden count with closed groups; every developer category
   has an ecosystem; the "never removed" browser claims hold against
-  `ChromeClassifier`.
+  every browser's classifier.
 * `crates/app/src/docker_page/view_tests.rs`: sections add up; permanent
   banner; read-only until Select; both acknowledgements are still required;
   controls locked during a scan; volumes locked when turned off; stale scan
@@ -565,8 +725,7 @@ with `File::open`, and the page holds no `Remover`, `ApprovedPlan` or `Cleaner`.
 
 ## 12. Future work
 
-* Per-app "Clear cache" from the Storage Analyzer and App Leftovers pages.
-* Re-check running apps at confirmation time (as Chrome already does) and
-  require an acknowledgement.
-* Firefox, Safari (with Full Disk Access) and Chromium-based browser profiles.
+* Firefox, Safari (with Full Disk Access), Chrome Beta/Dev/Canary, and
+  verifying the Edge, Brave, Vivaldi, Chromium and Arc layouts on real
+  machines (until then they only offer Review files).
 * Tool-driven cleanup (`brew cleanup`, `xcrun simctl delete unavailable`).

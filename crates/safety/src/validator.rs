@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::content_guard::content_protection_reason_below;
 use crate::{ProtectionRules, platform, starts_with_fs};
 
 /// Identity of a file at scan time, used to detect modification between
@@ -110,6 +111,9 @@ impl PathValidator {
         if let Some(reason) = self.rules.protection_reason(path) {
             return Err(ValidationError::Protected(reason));
         }
+        if let Some(reason) = content_protection_reason_below(path, self.rules.home_forms()) {
+            return Err(ValidationError::Protected(reason));
+        }
         Ok(())
     }
 
@@ -146,6 +150,10 @@ impl PathValidator {
         let real_parent = platform::canonicalize(parent).map_err(io_err)?;
         let real_path = real_parent.join(file_name);
         if let Some(reason) = self.rules.protection_reason(&real_path) {
+            return Err(ValidationError::Protected(reason));
+        }
+        // A symlinked parent may lead into `.git`, a database folder, etc.
+        if let Some(reason) = content_protection_reason_below(&real_path, self.rules.home_forms()) {
             return Err(ValidationError::Protected(reason));
         }
         // Equality is allowed: a single file may itself be an approved root.
@@ -342,5 +350,40 @@ mod tests {
         if unsafe { libc::getuid() } != 0 {
             assert_eq!(result, Err(ValidationError::PermissionDenied));
         }
+    }
+
+    #[test]
+    fn rejects_database_and_key_files_inside_approved_root() {
+        let f = fixture();
+        for name in ["a.sqlite", "id_rsa", "disk.vmdk", "logins.json"] {
+            let file = f.root.join(name);
+            fs::write(&file, b"x").unwrap();
+            assert!(
+                matches!(
+                    f.validator.validate_for_removal(&file, None),
+                    Err(ValidationError::Protected(_))
+                ),
+                "{name}"
+            );
+            assert!(file.exists());
+        }
+        let ok = f.root.join("a.bin");
+        fs::write(&ok, b"x").unwrap();
+        assert_eq!(f.validator.validate_for_removal(&ok, None), Ok(ok));
+    }
+
+    #[test]
+    fn rejects_file_reached_through_symlinked_parent_into_git() {
+        let f = fixture();
+        let git = f.outside.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("obj"), b"x").unwrap();
+        let link = f.root.join("lnk");
+        symlink(&git, &link).unwrap();
+        assert!(matches!(
+            f.validator.validate_for_removal(&link.join("obj"), None),
+            Err(ValidationError::Protected(_))
+        ));
+        assert!(git.join("obj").exists());
     }
 }

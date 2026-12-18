@@ -140,6 +140,10 @@ impl ScanPage {
                             .storage_scope
                             .is_none_or(|scope| scope.matches(&c.path, &self.home))
                         && self
+                            .app_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.shows(&c.target_root))
+                        && self
                             .class_filter
                             .matches(c.class, self.recommended.get(*i).copied().unwrap_or(false))
                         && (needle.is_empty()
@@ -229,8 +233,15 @@ impl ScanPage {
     /// Selects exactly the recommended files (adds to the selection).
     pub(super) fn select_recommended(&mut self) {
         self.select_mode = true;
-        for (s, rec) in self.selected.iter_mut().zip(&self.recommended) {
-            if *rec {
+        let Some(r) = &self.report else { return };
+        let scope = self.app_scope.as_ref();
+        for ((s, rec), c) in self
+            .selected
+            .iter_mut()
+            .zip(&self.recommended)
+            .zip(&r.candidates)
+        {
+            if *rec && scope.is_none_or(|sc| sc.shows(&c.target_root)) {
                 *s = true;
             }
         }
@@ -336,31 +347,37 @@ impl ScanPage {
             .as_deref()
             .and_then(|c| stats.category(c))
             .map_or_else(|| total.clone(), describe);
-        egui::ComboBox::from_id_salt((self.id, "category_pick"))
-            .selected_text(current)
-            .width(category_w)
-            .truncate()
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut category, None, &total);
-                for c in &stats.categories {
-                    ui.selectable_value(&mut category, Some(c.name.clone()), describe(c));
-                }
-            })
-            .response
-            .on_hover_text("Show one category");
+        // One app on show: the list of every app and its total do not apply.
+        if self.app_scope.is_none() {
+            egui::ComboBox::from_id_salt((self.id, "category_pick"))
+                .selected_text(current)
+                .width(category_w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut category, None, &total);
+                    for c in &stats.categories {
+                        ui.selectable_value(&mut category, Some(c.name.clone()), describe(c));
+                    }
+                })
+                .response
+                .on_hover_text("Show one category");
+        }
         let label = |f: ClassFilter| format!("{}  {} {}", f.icon(), f.label(), stats.count(f));
-        wrap_dropdown(ui, class_w + 20.0);
-        egui::ComboBox::from_id_salt((self.id, "class_pick"))
-            .selected_text(label(class))
-            .width(class_w)
-            .truncate()
-            .show_ui(ui, |ui| {
-                for f in ClassFilter::ALL {
-                    ui.selectable_value(&mut class, f, label(f));
-                }
-            })
-            .response
-            .on_hover_text("Show files by safety");
+        // The safety counts are the whole page's, not the one app's.
+        if self.app_scope.is_none() {
+            wrap_dropdown(ui, class_w + 20.0);
+            egui::ComboBox::from_id_salt((self.id, "class_pick"))
+                .selected_text(label(class))
+                .width(class_w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for f in ClassFilter::ALL {
+                        ui.selectable_value(&mut class, f, label(f));
+                    }
+                })
+                .response
+                .on_hover_text("Show files by safety");
+        }
         if category.is_some()
             && ui
                 .button(format!("{}  Details", egui_phosphor::regular::INFO))
@@ -398,7 +415,7 @@ impl ScanPage {
         } else {
             ("Select shown", "Unselect shown")
         };
-        if chips {
+        if chips && self.app_scope.is_none() {
             ui.horizontal_wrapped(|ui| {
                 for f in ClassFilter::ALL {
                     let text = format!("{}  {} {}", f.icon(), f.label(), self.stats.count(f));

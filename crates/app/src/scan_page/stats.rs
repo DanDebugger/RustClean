@@ -223,7 +223,13 @@ impl ScanPage {
             };
             if let Some(r) = &self.report {
                 for (i, c) in r.candidates.iter().enumerate() {
-                    if self.selected.get(i).copied().unwrap_or(false) {
+                    // A tick on a file the scope hides is not counted: it
+                    // never reaches a plan.
+                    let in_scope = self
+                        .app_scope
+                        .as_ref()
+                        .is_none_or(|sc| sc.shows(&c.target_root));
+                    if in_scope && self.selected.get(i).copied().unwrap_or(false) {
                         s.total.add(c.disk_usage);
                         s.recommended +=
                             usize::from(self.recommended.get(i).copied().unwrap_or(false));

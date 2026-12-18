@@ -65,12 +65,14 @@ impl Preferences {
         if page == Page::AppCaches {
             return self.picked.contains("junk");
         }
-        if page == Page::BackupSync {
-            return self.picked.contains("security");
-        }
         if matches!(
             page,
-            Page::Dashboard | Page::SmartScan | Page::Quarantine | Page::History | Page::Settings
+            Page::Dashboard
+                | Page::SmartScan
+                | Page::Backup
+                | Page::Quarantine
+                | Page::History
+                | Page::Settings
         ) {
             return true;
         }
@@ -208,7 +210,6 @@ mod tests {
             .unwrap();
             let p = load(t.path());
             assert!(p.onboarded && p.visible(Page::Security), "{saved}");
-            assert!(p.visible(Page::BackupSync), "{saved}");
             assert_eq!(p.picked, ["junk", "security"].into(), "{saved}");
             assert_eq!(p.units, UnitPref::Binary, "{saved}");
         }
